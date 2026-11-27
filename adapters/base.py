@@ -75,14 +75,34 @@ class UnsupportedOperation(RuntimeError):
 class ArtifactAssertion:
     """A machine-checkable acceptance criterion declared at dispatch time."""
 
-    kind: str                 # "file_exists" | "file_contains" | "git_commit" | "git_clean" | "path_absent"
-    target: str               # relative path (repo-relative) or branch name
+    kind: str                 # "file_exists" | "file_contains" | "git_commit" | "git_clean" | "git_branch" | "path_absent" | "command_exit_zero"
+    target: str = ""          # relative path (repo-relative), branch name, or command label
     value: str | None = None  # expected substring / commit subject fragment
     description: str = ""
+    argv: list[str] | None = None
+    timeout_s: int | None = None
+    immutable_paths: list[str] | None = None
+    allow_config_edits: bool = False
+    authorized_config_paths: list[str] | None = None
 
     def to_dict(self) -> dict:
-        return {"kind": self.kind, "target": self.target,
-                "value": self.value, "description": self.description}
+        out: dict[str, Any] = {
+            "kind": self.kind,
+            "target": self.target,
+            "value": self.value,
+            "description": self.description,
+        }
+        if self.argv is not None:
+            out["argv"] = list(self.argv)
+        if self.timeout_s is not None:
+            out["timeout_s"] = int(self.timeout_s)
+        if self.immutable_paths is not None:
+            out["immutable_paths"] = list(self.immutable_paths)
+        if self.allow_config_edits:
+            out["allow_config_edits"] = True
+        if self.authorized_config_paths is not None:
+            out["authorized_config_paths"] = list(self.authorized_config_paths)
+        return out
 
 
 @dataclass

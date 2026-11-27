@@ -49,6 +49,11 @@ from controlplane.handoff import (
 from controlplane.plane import ControlPlane
 from controlplane.project_context import ProjectContextStore
 from controlplane.store import TaskStore
+from controlplane.verify import (
+    MAX_COMMAND_TIMEOUT_S,
+    normalize_workspace_rel_path,
+    validate_command_argv,
+)
 
 #: Queue/state buckets used by the progress projection. Kept explicit so a new
 #: TaskState cannot silently fall out of the counts.
@@ -66,7 +71,152 @@ _NEEDS_HUMAN_STATES = (TaskState.DISPATCH_UNKNOWN.value, TaskState.UNKNOWN.value
 _HUMAN_BLOCKER_FLAGS = frozenset({
     "permission_blocked",
     "worker_not_authenticated",
+    "starting_stalled",
+    "needs_human",
 })
+
+_ALLOWED_ASSERTION_KINDS = frozenset({
+    "file_exists",
+    "file_contains",
+    "git_commit",
+    "git_clean",
+    "git_branch",
+    "path_absent",
+    "command_exit_zero",
+})
+_ALLOWED_ASSERTION_FIELDS = frozenset({
+    "kind",
+    "target",
+    "value",
+    "description",
+    "argv",
+    "timeout_s",
+    "immutable_paths",
+    "allow_config_edits",
+    "authorized_config_paths",
+})
+_BEHAVIORAL_ONLY_ASSERTION_FIELDS = frozenset({
+    "argv",
+    "timeout_s",
+    "immutable_paths",
+    "allow_config_edits",
+    "authorized_config_paths",
+})
+
+
+def _normalize_scope_paths(scope: Iterable[str] | None) -> list[str]:
+    if not scope:
+        return []
+    if isinstance(scope, (str, bytes)):
+        raise ValueError("scope must be a sequence of workspace-relative paths")
+    out: list[str] = []
+    for item in scope:
+        norm = normalize_workspace_rel_path(item, field="scope")
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def _deserialize_assertions(
+    assertions: Iterable[ArtifactAssertion | dict],
+) -> list[ArtifactAssertion]:
+    """Validate and materialize assertions fail-closed at submission time."""
+    out: list[ArtifactAssertion] = []
+    for index, raw in enumerate(assertions or ()):
+        if isinstance(raw, ArtifactAssertion):
+            data = raw.to_dict()
+        elif isinstance(raw, dict):
+            unknown = set(raw) - _ALLOWED_ASSERTION_FIELDS
+            if unknown:
+                raise ValueError(
+                    f"assertions[{index}] has unsupported fields: "
+                    + ", ".join(sorted(unknown)))
+            data = dict(raw)
+        else:
+            raise ValueError(f"assertions[{index}] must be an ArtifactAssertion or dict")
+
+        kind = data.get("kind")
+        if not isinstance(kind, str) or kind not in _ALLOWED_ASSERTION_KINDS:
+            raise ValueError(
+                f"assertions[{index}].kind is not allowed: {kind!r}")
+        if kind != "command_exit_zero":
+            bad = _BEHAVIORAL_ONLY_ASSERTION_FIELDS & {
+                k for k, v in data.items() if v is not None and v is not False
+            }
+            if bad:
+                raise ValueError(
+                    f"assertions[{index}] kind={kind!r} does not accept fields: "
+                    + ", ".join(sorted(bad)))
+            target = data.get("target")
+            if not isinstance(target, str) or not target.strip():
+                raise ValueError(f"assertions[{index}].target must be a non-empty string")
+            out.append(ArtifactAssertion(
+                kind=kind,
+                target=target.strip(),
+                value=data.get("value"),
+                description=str(data.get("description") or ""),
+            ))
+            continue
+
+        # Behavioral assertion: command_exit_zero
+        argv = data.get("argv")
+        validate_command_argv(argv)
+        clean_argv = [str(item).strip() for item in argv]
+        raw_target = data.get("target")
+        if raw_target is None or (isinstance(raw_target, str) and not raw_target.strip()):
+            target = " ".join(clean_argv[:3])
+        elif isinstance(raw_target, str):
+            target = raw_target.strip()
+        else:
+            raise ValueError(f"assertions[{index}].target must be a string")
+
+        timeout_s = data.get("timeout_s")
+        if timeout_s is not None:
+            if (not isinstance(timeout_s, int) or isinstance(timeout_s, bool)
+                    or not 1 <= timeout_s <= MAX_COMMAND_TIMEOUT_S):
+                raise ValueError(
+                    f"assertions[{index}].timeout_s must be an integer in "
+                    f"1..{MAX_COMMAND_TIMEOUT_S}")
+
+        immutable_paths = None
+        if data.get("immutable_paths") is not None:
+            raw_imm = data["immutable_paths"]
+            if isinstance(raw_imm, (str, bytes)) or not isinstance(raw_imm, list):
+                raise ValueError(
+                    f"assertions[{index}].immutable_paths must be a list of strings")
+            immutable_paths = [
+                normalize_workspace_rel_path(p, field=f"assertions[{index}].immutable_paths")
+                for p in raw_imm
+            ]
+
+        allow_config_edits = bool(data.get("allow_config_edits", False))
+        if "allow_config_edits" in data and not isinstance(data["allow_config_edits"], bool):
+            raise ValueError(f"assertions[{index}].allow_config_edits must be a boolean")
+
+        authorized_config_paths = None
+        if data.get("authorized_config_paths") is not None:
+            raw_auth = data["authorized_config_paths"]
+            if isinstance(raw_auth, (str, bytes)) or not isinstance(raw_auth, list):
+                raise ValueError(
+                    f"assertions[{index}].authorized_config_paths must be a list of strings")
+            authorized_config_paths = [
+                normalize_workspace_rel_path(
+                    p, field=f"assertions[{index}].authorized_config_paths")
+                for p in raw_auth
+            ]
+
+        out.append(ArtifactAssertion(
+            kind="command_exit_zero",
+            target=target,
+            value=data.get("value"),
+            description=str(data.get("description") or ""),
+            argv=clean_argv,
+            timeout_s=timeout_s,
+            immutable_paths=immutable_paths,
+            allow_config_edits=allow_config_edits,
+            authorized_config_paths=authorized_config_paths,
+        ))
+    return out
 
 #: Queue status of a handoff whose Git checkpoint is not (yet) kept alive by a
 #: private ref.  It is deliberately NOT ``ready``: the dispatcher only ever
@@ -110,6 +260,8 @@ def _task_attention_flags(task: dict) -> list[str]:
     if (task.get("queue_status") == "needs_human"
             and not flags and state == TaskState.UNKNOWN.value):
         flags.append("unknown")
+    elif task.get("queue_status") == "needs_human" and not flags:
+        flags.append("needs_human")
     return flags
 
 
@@ -281,7 +433,8 @@ class ProjectService:
                  "verdict": t.get("verdict"),
                  "queue_status": t.get("queue_status"),
                  "attention_flags": _task_attention_flags(t),
-                 "warnings": t.get("warnings") or []}
+                 "warnings": t.get("warnings") or [],
+                 "scope": list((t.get("metadata") or {}).get("scope") or [])}
                 for t in blockers],
             "narrative_progress": narrative,
             "needs_merge_context": needs_merge,
@@ -490,7 +643,8 @@ class ProjectService:
                             timeout_s: int = 900,
                             metadata: dict | None = None,
                             allow_blocked: bool = False,
-                            target_paths: Iterable[str] = ()) -> dict:
+                            target_paths: Iterable[str] = (),
+                            scope: Iterable[str] = ()) -> dict:
         """Build the project context, freeze the prompt, then enqueue.
 
         Ordering matters and is the whole point:
@@ -524,11 +678,11 @@ class ProjectService:
                 "and fail; use ControlPlane.enqueue with a raw command for shell "
                 "jobs without project context injection")
 
-        assertion_objs = [
-            a if isinstance(a, ArtifactAssertion) else ArtifactAssertion(**a)
-            for a in assertions]
+        assertion_objs = _deserialize_assertions(assertions)
+        normalized_scope = _normalize_scope_paths(scope)
         merged_targets = [
             *list(target_paths),
+            *normalized_scope,
             *self._assertion_target_paths(assertion_objs),
         ]
 
@@ -547,23 +701,28 @@ class ProjectService:
         if built.blocked and not allow_blocked:
             raise ContextBuildBlocked(built.gaps, built)
 
-        scope = {"workspace_id": built.workspace_id,
-                 "context_version": built.context_version}
+        digest_scope = {"workspace_id": built.workspace_id,
+                        "context_version": built.context_version}
+        merged_metadata = {
+            **(metadata or {}),
+            "project_task": True,
+            "context_gaps": built.gaps,
+            "context_warnings": built.warnings,
+        }
+        if normalized_scope:
+            merged_metadata["scope"] = normalized_scope
         record = self.plane.enqueue(
             built.effective_prompt, built.workspace_root or "",
             assertions=assertion_objs, policy=effective_policy,
             title=title or task[:60], idempotency_key=idempotency_key,
             timeout_s=timeout_s,
-            metadata={**(metadata or {}),
-                      "project_task": True,
-                      "context_gaps": built.gaps,
-                      "context_warnings": built.warnings},
+            metadata=merged_metadata,
             priority=priority, project_id=project_id,
             workspace_id=built.workspace_id,
             original_task=task,
             context_version=built.context_version,
             context_entry_refs=built.entry_refs,
-            digest_scope=scope)
+            digest_scope=digest_scope)
 
         out = dict(record)
         out["context"] = {
@@ -607,7 +766,8 @@ class ProjectService:
                        expected_handoff_signature: str | None = None,
                        policy: DispatchPolicy | dict | None = None,
                        timeout_s: int = 900,
-                       metadata: dict | None = None) -> dict:
+                       metadata: dict | None = None,
+                       scope: Iterable[str] = ()) -> dict:
         """Atomically persist a prepared handoff as an ordinary WorkItem.
 
         The readiness checks are rerun here to close the prepare/submit gap.  The
@@ -657,9 +817,7 @@ class ProjectService:
                 "prepared handoff changed before submit: expected "
                 f"{expected_handoff_signature}, got {prepared.handoff_signature}")
 
-        assertion_objs = [
-            item if isinstance(item, ArtifactAssertion) else ArtifactAssertion(**item)
-            for item in assertions]
+        assertion_objs = _deserialize_assertions(assertions)
         effective_policy.validate()
         submission_signature = handoff_signature({
             "prepared_handoff_signature": prepared.handoff_signature,
@@ -697,6 +855,7 @@ class ProjectService:
             "context_entry_refs": prepared.context_entry_refs,
             "unresolved": prepared.unresolved,
         }
+        normalized_scope = _normalize_scope_paths(scope)
         handoff_metadata = {
             **(metadata or {}),
             "handoff": True,
@@ -708,6 +867,8 @@ class ProjectService:
             "handoff_signature": submission_signature,
             "handoff_context": compact_context,
         }
+        if normalized_scope:
+            handoff_metadata["scope"] = normalized_scope
         # A reachable handoff is enqueued *deferred*: the row must be durable
         # before the protective ref is written (a rejected submission leaves no
         # ref), but it must not be claimable in that window either.  The

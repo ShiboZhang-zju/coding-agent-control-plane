@@ -1413,15 +1413,51 @@ class ControlPlane:
         eval_cwd = wt if in_worktree else observed_cwd
         eval_baseline = baseline
         if in_worktree and baseline:
-            eval_baseline = {**baseline, "cwd": wt, "status": "",
-                             "siblings": {}}  # peer worktrees are isolated by construction
+            eval_baseline = {
+                **baseline,
+                "cwd": wt,
+                "status": "",
+                "siblings": {},  # peer worktrees are isolated by construction
+                **(
+                    {"worktree_fingerprint": {"head": baseline.get("head"), "entries": []}}
+                    if "worktree_fingerprint" in baseline else {}
+                ),
+            }
 
         results = check_all(eval_cwd, assertions, eval_baseline) if eval_cwd else []
         violations: list[dict] = []
         if observed_cwd:
+            has_behavioral = any(a.kind == "command_exit_zero" for a in assertions)
             declared = [a.target for a in assertions if a.kind in ("file_exists", "file_contains")]
-            violations += side_effects(observed_cwd, baseline, allowed_paths=declared,
-                                       allowed_prefixes=(".codebuddy/",))
+            if has_behavioral and not in_worktree:
+                # Behavioral assertions verify repo code behavior rather than
+                # enumerating every edited source file; still enforce cross-project
+                # sibling isolation and declared scope boundaries if present.
+                task_scope = list((rec.get("metadata") or {}).get("scope") or [])
+                if task_scope:
+                    scope_prefixes = tuple(
+                        p.rstrip("/") + "/" for p in task_scope
+                    )
+                    violations += side_effects(
+                        observed_cwd, baseline,
+                        allowed_paths=[*declared, *task_scope],
+                        allowed_prefixes=(
+                            ".codebuddy/", ".pytest_cache/", "__pycache__/",
+                            *scope_prefixes,
+                        ),
+                    )
+                else:
+                    # Only check sibling repos for cross-project side effects;
+                    # local tamper protection is enforced by check_immutable_paths.
+                    violations += side_effects(
+                        observed_cwd, baseline,
+                        allowed_paths=declared,
+                        allowed_prefixes=(".codebuddy/",),
+                        check_local=False,
+                    )
+            else:
+                violations += side_effects(observed_cwd, baseline, allowed_paths=declared,
+                                           allowed_prefixes=(".codebuddy/",))
         verdict = verdict_for(snap.state, snap.state is not TaskState.UNKNOWN, results, violations)
 
         patch = {
@@ -1448,6 +1484,10 @@ class ControlPlane:
         # reach the Ledger, otherwise the only visible outcome is "succeeded"
         # plus missing artifacts, which hides the actual cause from the operator.
         incoming_warnings = [str(w) for w in (snap.warnings or [])]
+        for item in results:
+            if item.get("tampered"):
+                paths_str = ",".join(str(p) for p in (item.get("tampered_paths") or []))
+                incoming_warnings.append(f"TAMPER_DETECTED:{paths_str}")
         # Repeated observation of the same unchanged violation must not re-append
         # the same line (see ``side_effect_warnings``); a genuinely new violation
         # still changes the fingerprint and is added. ``warnings`` stays

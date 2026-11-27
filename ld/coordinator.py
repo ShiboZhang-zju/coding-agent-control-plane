@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any, Protocol
 
+from controlplane.verify import normalize_workspace_rel_path
 from ld.decision import (
     DecisionPolicyError,
     DecisionValidationError,
@@ -46,7 +49,91 @@ _HUMAN_ATTENTION_FLAGS = {
     # The Worker had no usable login and executed nothing. Only a human can
     # repair that, so LD must hand the task over instead of retrying.
     "worker_not_authenticated",
+    # Phase 2/3: stalled starting or explicitly parked needs_human work items.
+    "starting_stalled",
+    "needs_human",
 }
+
+#: Flags that always lock the entire project regardless of scope disjointness
+#: (e.g., an unauthenticated Worker fails every task in the project).
+_ALWAYS_PROJECT_WIDE_FLAGS = frozenset({"worker_not_authenticated"})
+
+#: Global shared configuration files whose presence in either the blocked task's
+#: scope or the candidate task's scope forces fail-closed project-wide gating.
+GLOBAL_SHARED_CONFIG_FILES = frozenset({
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "pytest.ini",
+    "conftest.py",
+    "tox.ini",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "pipfile",
+    "pipfile.lock",
+    "poetry.lock",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "tsconfig.json",
+    "cargo.toml",
+    "cargo.lock",
+    "go.mod",
+    "go.sum",
+    "makefile",
+    "dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    ".env",
+    ".gitignore",
+    "agents.md",
+})
+
+_GLOBAL_SHARED_CONFIG_PREFIXES = (".github/", "config/")
+
+
+def _normalize_gate_scope(paths: Sequence[str] | None) -> list[str]:
+    if not paths:
+        return []
+    out: list[str] = []
+    for raw in paths:
+        try:
+            norm = normalize_workspace_rel_path(str(raw), field="scope")
+        except ValueError:
+            # Malformed/escaping path in stored metadata -> fail closed as root.
+            return ["."]
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def touches_global_shared_config(scope_paths: Sequence[str]) -> bool:
+    """Return True if any normalized scope path touches repo root or shared config."""
+    for path in _normalize_gate_scope(scope_paths):
+        if path in ("", "."):
+            return True
+        lower = path.lower()
+        if any(lower.startswith(prefix) for prefix in _GLOBAL_SHARED_CONFIG_PREFIXES):
+            return True
+        if PurePosixPath(lower).name in GLOBAL_SHARED_CONFIG_FILES:
+            return True
+    return False
+
+
+def scopes_overlap(scope_a: Sequence[str], scope_b: Sequence[str]) -> bool:
+    """Return True if two normalized scope path sets intersect (exact or prefix)."""
+    norm_a = _normalize_gate_scope(scope_a)
+    norm_b = _normalize_gate_scope(scope_b)
+    if not norm_a or not norm_b:
+        return True  # fail-closed when either side lacks explicit scope
+    for a in norm_a:
+        for b in norm_b:
+            if a == "." or b == "." or a == b:
+                return True
+            if a.startswith(b + "/") or b.startswith(a + "/"):
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -115,6 +202,7 @@ class LDCoordinator:
         model_authorized_security_domains: tuple[str, ...] = (),
         goal_security_domain: str = "local",
         fault_hook: Callable[[str], None] | None = None,
+        strict_project_write_lock: bool | None = None,
     ):
         unknown = set(model_authorized_security_domains) - _SECURITY_DOMAINS
         if unknown:
@@ -129,6 +217,11 @@ class LDCoordinator:
         # Test-only crash injection at named persistence boundaries; None in
         # production.  See scripts/t39_m4_goal_reliability.py.
         self._fault_hook = fault_hook
+        if strict_project_write_lock is None:
+            env_flag = os.environ.get("LD_STRICT_PROJECT_WRITE_LOCK", "").strip().lower()
+            self._strict_project_write_lock = env_flag in ("1", "true", "yes", "on")
+        else:
+            self._strict_project_write_lock = bool(strict_project_write_lock)
 
     def _hook(self, point: str) -> None:
         if self._fault_hook is not None:
@@ -299,14 +392,16 @@ class LDCoordinator:
         # new writes after the proposed action is known, so an LD can still
         # inspect the affected task and report useful evidence to the owner.
         if decision.action is LDAction.SUBMIT_TASK and target_progress:
-            blockers = self._project_attention_blockers(target_progress)
+            blockers = self._project_attention_blockers(
+                target_progress, decision,
+                strict_project_lock=self._strict_project_write_lock)
             if blockers:
                 return self._human_result(
                     project_id=decision.project_id,
                     reason="deterministic project safety gate requires Human Owner input",
                     next_state="human_required",
                     blocking_reasons=blockers,
-                    evidence_refs=self._blocker_evidence(target_progress),
+                    evidence_refs=self._blocker_evidence(target_progress, blockers),
                     source="deterministic_guard",
                     dry_run=dry_run,
                     decision=decision,
@@ -543,16 +638,77 @@ class LDCoordinator:
                 "task inspection requires an explicit project scope")
 
     @staticmethod
-    def _project_attention_blockers(progress: dict) -> list[str]:
+    def _project_attention_blockers(
+        progress: dict,
+        decision: LDDecision | None = None,
+        *,
+        strict_project_lock: bool = False,
+    ) -> list[str]:
+        """Fine-grained fail-closed M4A-01 write gate.
+
+        Narrowing rule:
+        - When ``strict_project_lock=True`` or ``decision is None``: block on
+          every task carrying a human-attention flag (project-wide fail-closed).
+        - ``worker_not_authenticated`` is always project-wide (no task can run).
+        - Otherwise, a blocked task blocks the new submission UNLESS *both* the
+          blocked task and the candidate submission explicitly declare non-empty
+          ``scope`` paths, neither scope touches global shared config files (or
+          repo root), AND their normalized paths/directory prefixes are disjoint.
+        """
+        candidate_scope = (
+            _normalize_gate_scope(decision.parameters.get("scope"))
+            if decision is not None else []
+        )
+        candidate_isolated = (
+            decision is not None
+            and not strict_project_lock
+            and bool(candidate_scope)
+            and not touches_global_shared_config(candidate_scope)
+        )
+
         blockers: list[str] = []
         for task in progress.get("blocked_tasks", []):
-            for flag in task.get("attention_flags", []):
-                if flag in _HUMAN_ATTENTION_FLAGS:
-                    blockers.append(f"{flag}:task:{task.get('task_id')}")
+            relevant = [
+                flag for flag in task.get("attention_flags", [])
+                if flag in _HUMAN_ATTENTION_FLAGS
+            ]
+            if not relevant:
+                continue
+            task_id = task.get("task_id")
+            if strict_project_lock or decision is None:
+                for flag in relevant:
+                    blockers.append(f"{flag}:task:{task_id}")
+                continue
+            if any(flag in _ALWAYS_PROJECT_WIDE_FLAGS for flag in relevant):
+                for flag in relevant:
+                    blockers.append(f"{flag}:task:{task_id}")
+                continue
+            blocker_scope = _normalize_gate_scope(task.get("scope"))
+            if (candidate_isolated
+                    and blocker_scope
+                    and not touches_global_shared_config(blocker_scope)
+                    and not scopes_overlap(blocker_scope, candidate_scope)):
+                # Disjoint explicit scopes with zero shared-config overlap.
+                continue
+            for flag in relevant:
+                blockers.append(f"{flag}:task:{task_id}")
         return list(dict.fromkeys(blockers))
 
     @staticmethod
-    def _blocker_evidence(progress: dict) -> list[str]:
+    def _blocker_evidence(
+        progress: dict,
+        blockers: Sequence[str] | None = None,
+    ) -> list[str]:
+        if blockers:
+            refs: list[str] = []
+            for item in blockers:
+                if ":task:" in item:
+                    tid = item.split(":task:", 1)[1]
+                    ref = f"task:{tid}"
+                    if ref not in refs:
+                        refs.append(ref)
+            if refs:
+                return refs
         return [f"task:{task['task_id']}" for task in progress.get("blocked_tasks", [])
                 if task.get("task_id")]
 
@@ -1475,6 +1631,7 @@ class LDCoordinator:
                         timeout_s=int(params.get("timeout_s") or 900),
                         checkpoint_mode="reachable",
                         require_checkpoint=True,
+                        scope=params.get("scope") or (),
                         metadata={"submitted_by": "ld", "ld_stage": "m4-b",
                                   "ld_goal_ref": ref, "ld_goal_id": goal_id,
                                   "ld_goal_step": step,

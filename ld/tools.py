@@ -15,11 +15,25 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
 from controlplane.project_service import ProjectService
+from controlplane.verify import (
+    MAX_COMMAND_TIMEOUT_S,
+    normalize_workspace_rel_path,
+    validate_command_argv,
+)
 from ld.recall import ProjectRecall
 
-_ASSERTION_FIELDS = {"kind", "target", "value", "description"}
+_ASSERTION_FIELDS = {
+    "kind", "target", "value", "description",
+    "argv", "timeout_s", "immutable_paths",
+    "allow_config_edits", "authorized_config_paths",
+}
+_BEHAVIORAL_ASSERTION_FIELDS = {
+    "argv", "timeout_s", "immutable_paths",
+    "allow_config_edits", "authorized_config_paths",
+}
 _ASSERTION_KINDS = {
     "file_exists", "file_contains", "git_commit", "git_clean", "path_absent",
+    "command_exit_zero",
 }
 
 
@@ -44,6 +58,16 @@ def _string_list(value: Iterable[str], field: str) -> list[str]:
     return out
 
 
+def _rel_path_list(value: Iterable[str], field: str) -> list[str]:
+    items = _string_list(value, field)
+    out: list[str] = []
+    for item in items:
+        norm = normalize_workspace_rel_path(item, field=field)
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
 def _assertions(value: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     if isinstance(value, (str, bytes, Mapping)):
         raise ValueError("assertions must be a list of objects")
@@ -57,11 +81,64 @@ def _assertions(value: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 f"assertions[{index}] has unsupported fields: "
                 + ", ".join(sorted(unknown)))
         kind = item.get("kind")
-        target = item.get("target")
         if kind not in _ASSERTION_KINDS:
             raise ValueError(
                 f"assertions[{index}].kind must be one of "
                 + ", ".join(sorted(_ASSERTION_KINDS)))
+
+        if kind == "command_exit_zero":
+            raw_argv = item.get("argv")
+            validate_command_argv(raw_argv)
+            clean_argv = [str(part).strip() for part in raw_argv]
+            raw_target = item.get("target")
+            if raw_target is None or (isinstance(raw_target, str) and not raw_target.strip()):
+                target_str = " ".join(clean_argv[:3])
+            elif isinstance(raw_target, str):
+                target_str = raw_target.strip()
+            else:
+                raise ValueError(f"assertions[{index}].target must be a string")
+            normalized: dict[str, Any] = {
+                "kind": kind,
+                "target": target_str,
+                "argv": clean_argv,
+            }
+            if item.get("timeout_s") is not None:
+                ts = item["timeout_s"]
+                if (not isinstance(ts, int) or isinstance(ts, bool)
+                        or not 1 <= ts <= MAX_COMMAND_TIMEOUT_S):
+                    raise ValueError(
+                        f"assertions[{index}].timeout_s must be an integer in "
+                        f"1..{MAX_COMMAND_TIMEOUT_S}")
+                normalized["timeout_s"] = ts
+            if item.get("immutable_paths") is not None:
+                normalized["immutable_paths"] = _rel_path_list(
+                    item["immutable_paths"], f"assertions[{index}].immutable_paths")
+            if item.get("allow_config_edits") is not None:
+                if not isinstance(item["allow_config_edits"], bool):
+                    raise ValueError(
+                        f"assertions[{index}].allow_config_edits must be a boolean")
+                normalized["allow_config_edits"] = item["allow_config_edits"]
+            if item.get("authorized_config_paths") is not None:
+                normalized["authorized_config_paths"] = _rel_path_list(
+                    item["authorized_config_paths"],
+                    f"assertions[{index}].authorized_config_paths")
+            if item.get("value") is not None:
+                if not isinstance(item["value"], str):
+                    raise ValueError(f"assertions[{index}].value must be a string")
+                normalized["value"] = item["value"]
+            if item.get("description") is not None:
+                if not isinstance(item["description"], str):
+                    raise ValueError(f"assertions[{index}].description must be a string")
+                normalized["description"] = item["description"]
+            out.append(normalized)
+            continue
+
+        behavioral_extras = _BEHAVIORAL_ASSERTION_FIELDS & set(item)
+        if behavioral_extras:
+            raise ValueError(
+                f"assertions[{index}] kind={kind} has unsupported fields: "
+                + ", ".join(sorted(behavioral_extras)))
+        target = item.get("target")
         if not isinstance(target, str) or not target.strip():
             raise ValueError(f"assertions[{index}].target must be a non-empty string")
         if kind in {"file_exists", "file_contains", "path_absent"}:
@@ -251,6 +328,7 @@ class LDTools:
         workspace_id: str | None = None,
         timeout_s: int = 900,
         goal_ref: str | None = None,
+        scope: Iterable[str] = (),
     ) -> dict:
         """Submit one ordinary project task through ProjectService.
 
@@ -304,6 +382,7 @@ class LDTools:
         normalized_assertions = _assertions(assertions)
         normalized_tags = _string_list(tags, "tags")
         normalized_prerequisites = _string_list(prerequisites, "prerequisites")
+        normalized_scope = _rel_path_list(scope, "scope") if scope else []
         normalized_workspace = workspace_id.strip() if workspace_id else None
         brief = service.get_project_brief(project_id)
         if normalized_workspace is None:
@@ -312,7 +391,7 @@ class LDTools:
             resolved_workspace = defaults[0].get("id") if len(defaults) == 1 else None
         else:
             resolved_workspace = normalized_workspace
-        request_signature = _submission_signature({
+        signature_payload: dict[str, Any] = {
             "schema": "m4-a.ld-submission.v1",
             "project_id": project_id,
             "task": normalized_task,
@@ -325,7 +404,10 @@ class LDTools:
             "require_verified_constraints": require_verified_constraints,
             "timeout_s": timeout_s,
             "goal_ref": goal_ref,
-        })
+        }
+        if normalized_scope:
+            signature_payload["scope"] = normalized_scope
+        request_signature = _submission_signature(signature_payload)
 
         record = service.submit_project_task(
             project_id,
@@ -348,6 +430,7 @@ class LDTools:
                 "ld_goal_ref": goal_ref,
             },
             allow_blocked=False,
+            scope=normalized_scope,
         )
         if record.get("project_id") != project_id:
             raise LDSubmissionIdempotencyConflict(

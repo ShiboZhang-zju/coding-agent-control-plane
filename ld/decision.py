@@ -12,6 +12,12 @@ from enum import Enum
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
+from controlplane.verify import (
+    MAX_COMMAND_TIMEOUT_S,
+    normalize_workspace_rel_path,
+    validate_command_argv,
+)
+
 
 class DecisionValidationError(ValueError):
     """A model decision is not in the deterministic M4-A schema."""
@@ -56,9 +62,18 @@ _RECALL_OBJECT_TYPES = {
     "project", "goal", "task", "attempt", "session", "evidence",
     "context_entry",
 }
-_ASSERTION_FIELDS = {"kind", "target", "value", "description"}
+_ASSERTION_FIELDS = {
+    "kind", "target", "value", "description",
+    "argv", "timeout_s", "immutable_paths",
+    "allow_config_edits", "authorized_config_paths",
+}
+_BEHAVIORAL_ASSERTION_FIELDS = {
+    "argv", "timeout_s", "immutable_paths",
+    "allow_config_edits", "authorized_config_paths",
+}
 _ASSERTION_KINDS = {
     "file_exists", "file_contains", "git_commit", "git_clean", "path_absent",
+    "command_exit_zero",
 }
 _PROJECT_COUNT_FIELDS = {
     "total", "active", "verified", "rejected", "inconclusive", "pending",
@@ -126,6 +141,19 @@ def _boolean(value: Any, field: str) -> bool:
     return value
 
 
+def _validate_rel_path_list(value: Any, field: str) -> list[str]:
+    items = _string_list(value, field)
+    out: list[str] = []
+    for idx, item in enumerate(items):
+        try:
+            norm = normalize_workspace_rel_path(item, field=f"{field}[{idx}]")
+        except ValueError as exc:
+            raise DecisionPolicyError(str(exc)) from exc
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
 def _validate_assertions(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         raise DecisionValidationError("parameters.assertions must be an array")
@@ -133,11 +161,63 @@ def _validate_assertions(value: Any) -> list[dict[str, Any]]:
     for index, raw in enumerate(value):
         item = _object(raw, f"parameters.assertions[{index}]")
         _reject_unknown(item, _ASSERTION_FIELDS, f"parameters.assertions[{index}]")
-        _require(item, {"kind", "target"}, f"parameters.assertions[{index}]")
+        _require(item, {"kind"}, f"parameters.assertions[{index}]")
         kind = _nonempty_string(item["kind"], f"parameters.assertions[{index}].kind")
         if kind not in _ASSERTION_KINDS:
             raise DecisionValidationError(
                 f"parameters.assertions[{index}].kind is not allowed: {kind}")
+
+        if kind == "command_exit_zero":
+            _require(item, {"argv"}, f"parameters.assertions[{index}]")
+            raw_argv = _string_list(
+                item["argv"], f"parameters.assertions[{index}].argv")
+            try:
+                validate_command_argv(raw_argv)
+            except ValueError as exc:
+                raise DecisionPolicyError(
+                    f"parameters.assertions[{index}].argv rejected by policy: {exc}"
+                ) from exc
+            target = (
+                _nonempty_string(item["target"], f"parameters.assertions[{index}].target")
+                if item.get("target") is not None
+                else " ".join(raw_argv[:3])
+            )
+            normalized: dict[str, Any] = {
+                "kind": kind,
+                "target": target,
+                "argv": raw_argv,
+            }
+            if item.get("timeout_s") is not None:
+                normalized["timeout_s"] = _integer(
+                    item["timeout_s"], f"parameters.assertions[{index}].timeout_s",
+                    minimum=1, maximum=MAX_COMMAND_TIMEOUT_S)
+            if item.get("immutable_paths") is not None:
+                normalized["immutable_paths"] = _validate_rel_path_list(
+                    item["immutable_paths"],
+                    f"parameters.assertions[{index}].immutable_paths")
+            if item.get("allow_config_edits") is not None:
+                normalized["allow_config_edits"] = _boolean(
+                    item["allow_config_edits"],
+                    f"parameters.assertions[{index}].allow_config_edits")
+            if item.get("authorized_config_paths") is not None:
+                normalized["authorized_config_paths"] = _validate_rel_path_list(
+                    item["authorized_config_paths"],
+                    f"parameters.assertions[{index}].authorized_config_paths")
+            if item.get("value") is not None:
+                normalized["value"] = _nonempty_string(
+                    item["value"], f"parameters.assertions[{index}].value")
+            if item.get("description") is not None:
+                normalized["description"] = _nonempty_string(
+                    item["description"], f"parameters.assertions[{index}].description")
+            out.append(normalized)
+            continue
+
+        behavioral_extras = _BEHAVIORAL_ASSERTION_FIELDS & set(item)
+        if behavioral_extras:
+            raise DecisionPolicyError(
+                f"parameters.assertions[{index}] kind={kind} has unsupported fields: "
+                + ", ".join(sorted(behavioral_extras)))
+        _require(item, {"kind", "target"}, f"parameters.assertions[{index}]")
         target = _nonempty_string(
             item["target"], f"parameters.assertions[{index}].target")
         if kind in {"file_exists", "file_contains", "path_absent"}:
@@ -146,7 +226,7 @@ def _validate_assertions(value: Any) -> list[dict[str, Any]]:
                     or ".." in posix_target.parts):
                 raise DecisionValidationError(
                     f"parameters.assertions[{index}].target must stay inside the workspace")
-        normalized: dict[str, Any] = {
+        normalized = {
             "kind": kind,
             "target": target,
         }
@@ -265,6 +345,7 @@ def _validate_submit(project_id: str | None, parameters: dict[str, Any]) -> dict
     allowed = {
         "task", "assertions", "priority", "idempotency_key", "title", "tags",
         "prerequisites", "require_verified_constraints", "workspace_id", "timeout_s",
+        "scope",
     }
     _reject_unknown(parameters, allowed, "parameters")
     _require(parameters, {"task", "idempotency_key"}, "parameters")
@@ -294,6 +375,9 @@ def _validate_submit(project_id: str | None, parameters: dict[str, Any]) -> dict
     if "timeout_s" in parameters:
         out["timeout_s"] = _integer(parameters["timeout_s"], "parameters.timeout_s",
                                     minimum=1, maximum=86_400)
+    if "scope" in parameters:
+        out["scope"] = _validate_rel_path_list(
+            parameters["scope"], "parameters.scope")
     return out
 
 
@@ -529,6 +613,7 @@ def decision_schema() -> dict[str, Any]:
                 "optional_parameters": [
                     "assertions", "priority", "title", "tags", "prerequisites",
                     "require_verified_constraints", "workspace_id", "timeout_s",
+                    "scope",
                 ],
                 "parameter_notes": {
                     "prerequisites": (
@@ -541,10 +626,16 @@ def decision_schema() -> dict[str, Any]:
                     "idempotency_key": (
                         "required; inside a persistent goal the control plane "
                         "replaces it with a key derived from the goal step"),
+                    "scope": (
+                        "optional workspace-relative file/directory paths this task "
+                        "edits; enables fine-grained write gating against unrelated "
+                        "blocked tasks"),
                     "assertions": (
-                        "artifact checks the control plane verifies independently "
-                        "after the task: file_exists / file_contains / path_absent / "
-                        "git_commit / git_clean / git_branch"),
+                        "artifact or behavioral checks the control plane verifies "
+                        "independently after the task: file_exists / file_contains / "
+                        "path_absent / git_commit / git_clean / command_exit_zero "
+                        "(structured argv allowlisted test runner + optional "
+                        "immutable_paths and timeout_s)"),
                 },
             },
             "wait": {"required_parameters": ["task_id"]},
