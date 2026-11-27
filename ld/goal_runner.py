@@ -52,8 +52,10 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Callable, Mapping
 from typing import Any
 
+from controlplane.db import Database, UnitOfWork
 from ld.goal_store import GoalLeaseHeld, GoalLeaseLost
 #: Goal statuses the runner is allowed to consider at all.  ``needs_human``,
 #: ``completed`` and ``failed`` are terminal for automation: only a Human Owner
@@ -93,31 +95,75 @@ class GoalRunnerStore:
     cause at most one redundant, idempotent LD decision.
     """
 
-    def __init__(self, ledger_path):
-        self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(ledger_path), timeout=15,
-                                     check_same_thread=False,
-                                     isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA busy_timeout=15000")
-        self._conn.executescript(_SCHEMA)
+    def __init__(self, ledger_path=None, *, db: Database | None = None,
+                 fault_hook: Callable[[str], None] | None = None):
+        self._fault_hook = fault_hook
+        if db is not None:
+            self._db = db
+            self._owns_db = False
+            self.path = str(db.path)
+        else:
+            if ledger_path is None:
+                raise ValueError("GoalRunnerStore requires ledger_path or db")
+            self.path = str(ledger_path)
+            self._db = Database(
+                ledger_path, read_only=False, timeout_s=15.0,
+                busy_timeout_ms=15000,
+            )
+            self._owns_db = True
+        self._lock = self._db.lock
+        self._conn = self._db.conn
+        self._db.executescript(_SCHEMA)
+
+    @property
+    def db(self) -> Database:
+        return self._db
+
+    def transaction(self):
+        return self._db.transaction()
+
+    def uow(self) -> UnitOfWork:
+        return self._db.uow()
 
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        if self._owns_db:
+            self._db.close()
 
-    @contextlib.contextmanager
     def _txn(self):
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield self._conn
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            else:
-                self._conn.execute("COMMIT")
+        return self._db.transaction()
+
+    def _hook(self, point: str) -> None:
+        if self._fault_hook is not None:
+            self._fault_hook(point)
+
+    def record_work_item_terminal(
+        self, goal_id: str, *, task_id: str, state: str, verdict: str,
+        now: float | None = None,
+    ) -> dict:
+        """Atomically invalidate stale skip bookkeeping when a WorkItem terminates.
+
+        Designed to execute inside the same :class:`UnitOfWork` transaction as
+        the ``work_items`` terminal state/verdict write (closing ``M4C-R01``):
+        clears ``last_signature`` and ``next_attempt_at`` so the goal wakes
+        deterministically on the next sweep without a cross-connection window.
+        """
+        ts = float(time.time() if now is None else now)
+        outcome = f"task_terminal:{task_id}:{state}:{verdict}"
+        with self._txn() as conn:
+            self._hook("terminal_bookkeeping_mid")
+            conn.execute(
+                "INSERT INTO ld_goal_runner (goal_id, last_signature,"
+                " last_observed_at, next_attempt_at, runs, last_outcome, updated_at)"
+                " VALUES (?,NULL,?,0,0,?,?)"
+                " ON CONFLICT(goal_id) DO UPDATE SET"
+                " last_signature=NULL,"
+                " last_observed_at=excluded.last_observed_at,"
+                " next_attempt_at=0,"
+                " last_outcome=excluded.last_outcome,"
+                " updated_at=excluded.updated_at",
+                (goal_id, ts, outcome, ts),
+            )
+        return self.get(goal_id) or {}
 
     def get(self, goal_id: str) -> dict | None:
         with self._lock:
@@ -297,11 +343,15 @@ class LDGoalRunner:
         self._coordinator = coordinator
         self._goals = goal_store
         if runner_store is None:
-            path = getattr(goal_store, "path", None)
-            if not path:
-                raise ValueError(
-                    "goal_store must expose its ledger path to share bookkeeping")
-            runner_store = GoalRunnerStore(path)
+            shared_db = getattr(goal_store, "db", None)
+            if shared_db is not None and not getattr(shared_db, "read_only", False):
+                runner_store = GoalRunnerStore(db=shared_db)
+            else:
+                path = getattr(goal_store, "path", None)
+                if not path:
+                    raise ValueError(
+                        "goal_store must expose its ledger path to share bookkeeping")
+                runner_store = GoalRunnerStore(path)
         self._runner = runner_store
         self._max_decisions = max_decisions
         self._max_tasks = max_tasks
@@ -317,6 +367,41 @@ class LDGoalRunner:
         self._lifetime_max_tasks = lifetime_max_tasks
         self._owner = owner
         self._clock = wall_clock
+
+    def bind_plane(self, plane) -> bool:
+        """Attach an atomic terminal-observation hook on ``plane`` (``M4C-R01``).
+
+        Uses dependency inversion: ``controlplane`` calls an opaque callback
+        inside its own ``work_items`` terminal transaction without importing
+        ``ld``.  Returns True when bound to a plane sharing the same Database.
+        """
+        register = getattr(plane, "register_terminal_hook", None)
+        if not callable(register):
+            return False
+
+        def _on_terminal(work_item: dict) -> None:
+            meta = work_item.get("metadata") or {}
+            goal_id = meta.get("ld_goal_id")
+            if not goal_id:
+                goal_ref = meta.get("ld_goal_ref")
+                if goal_ref:
+                    for goal in self._goals.all_goals():
+                        if goal.get("goal_ref") == goal_ref:
+                            goal_id = goal.get("goal_id")
+                            break
+            if not goal_id:
+                return
+            self._runner.record_work_item_terminal(
+                str(goal_id),
+                task_id=str(work_item.get("task_id") or ""),
+                state=str(work_item.get("state") or ""),
+                verdict=str(work_item.get("verdict") or ""),
+                now=self._clock(),
+            )
+
+        register(_on_terminal)
+        plane_db = getattr(getattr(plane, "store", None), "db", None)
+        return plane_db is not None and plane_db is self._runner.db
 
     def close(self) -> None:
         try:

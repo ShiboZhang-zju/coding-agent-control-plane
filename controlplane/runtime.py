@@ -41,6 +41,10 @@ class RuntimeConfig:
     max_backoff_s: float = 300.0
     orphan_scan_on_start: bool = False
     idle_sleep_cap_s: float = 1.0
+    #: Production ``starting`` stall threshold (UI1-R08).  A task stuck in
+    #: ``state='starting'`` with no Worker job past this duration is atomically
+    #: converged to ``failed/rejected/needs_human``.
+    starting_timeout_s: float = 900.0
 
     def validate(self) -> None:
         values = {
@@ -52,6 +56,7 @@ class RuntimeConfig:
             "idle_sleep_cap_s": self.idle_sleep_cap_s,
             "max_concurrent_tasks": self.max_concurrent_tasks,
             "max_dispatch_per_cycle": self.max_dispatch_per_cycle,
+            "starting_timeout_s": self.starting_timeout_s,
         }
         bad = [name for name, value in values.items() if value <= 0]
         if bad:
@@ -104,6 +109,14 @@ class ControlPlaneRuntime:
         # lifecycle, backoff and status surface own it, and both paths share
         # one Ledger.  ``None`` keeps the pre-M4-C runtime exactly as it was.
         self.goal_runner = goal_runner
+        if goal_runner is not None:
+            bind = getattr(goal_runner, "bind_plane", None)
+            if callable(bind):
+                runner_store = getattr(goal_runner, "_runner", None)
+                plane_db = getattr(getattr(plane, "store", None), "db", None)
+                runner_db = getattr(runner_store, "db", None)
+                if plane_db is not None and plane_db is runner_db:
+                    bind(plane)
         self._monotonic = monotonic
         self._wall_clock = wall_clock
         self._stop = threading.Event()
@@ -284,7 +297,7 @@ class ControlPlaneRuntime:
             now = self._monotonic()
             if force or now >= self._next_known:
                 result["known_jobs"] = self._run_path(
-                    "known_jobs", self.plane.refresh_known_jobs,
+                    "known_jobs", self._observe_known_jobs,
                     self.config.known_refresh_interval_s)
             now = self._monotonic()
             if force or now >= self._next_scan:
@@ -298,6 +311,20 @@ class ControlPlaneRuntime:
             with self._state_lock:
                 self._state["cycles"] += 1
             return result
+
+    def _observe_known_jobs(self) -> dict[str, Any]:
+        """Refresh known Worker jobs and reap stalled ``starting`` tasks (UI1-R08)."""
+        refreshed = self.plane.refresh_known_jobs()
+        stalled = None
+        reap = getattr(self.plane, "reap_stalled_starting", None)
+        if callable(reap):
+            stalled = reap(
+                timeout_s=self.config.starting_timeout_s,
+                now=self._wall_clock(),
+            )
+        if stalled is not None:
+            return {**refreshed, "stalled_starting": stalled}
+        return refreshed
 
     def _dispatch_ready(self) -> dict[str, Any]:
         # Precondition sweep before claiming: a handoff whose protective ref
@@ -376,11 +403,13 @@ class ControlPlaneRuntime:
     def _compact_result(name: str, result: dict) -> dict[str, Any]:
         """Keep runtime status bounded; detailed history belongs in the ledger."""
         if name == "known_jobs":
+            stalled = result.get("stalled_starting") or {}
             return {
                 "ok": result.get("ok", True),
                 "checked": result.get("checked", 0),
                 "updated": len(result.get("updated") or []),
                 "anomalies": len(result.get("anomalies") or []),
+                "stalled_starting_converged": stalled.get("count", 0),
             }
         if name == "dispatch_queue":
             return {

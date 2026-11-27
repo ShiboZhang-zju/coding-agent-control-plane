@@ -88,6 +88,9 @@ def main() -> int:
     ap.add_argument("--max-concurrent", type=int, default=4)
     ap.add_argument("--max-dispatch-per-cycle", type=int, default=4)
     ap.add_argument("--max-backoff", type=float, default=300.0)
+    ap.add_argument("--starting-timeout", type=float, default=900.0,
+                    help="seconds before a job-less starting WorkItem converges "
+                         "to failed/needs_human (UI1-R08)")
     ap.add_argument("--scan-on-start", action="store_true")
     ap.add_argument("--once", action="store_true",
                     help="run one forced known-job refresh and orphan scan, then exit")
@@ -127,8 +130,9 @@ def main() -> int:
             adapter, store, require_registered_projects=True,
             node_id=args.node_id, worker_instance_id=args.worker_instance_id)
         if args.advance_goals:
-            goal_store = LDGoalStore(store.path, lease_s=args.goal_lease_s)
+            goal_store = LDGoalStore(db=store.db, lease_s=args.goal_lease_s)
             goal_runner = build_goal_runner(plane, store, args, goal_store)
+            goal_runner.bind_plane(plane)
         runtime = ControlPlaneRuntime(
             plane,
             RuntimeConfig(
@@ -140,6 +144,7 @@ def main() -> int:
                 max_dispatch_per_cycle=args.max_dispatch_per_cycle,
                 max_backoff_s=args.max_backoff,
                 orphan_scan_on_start=args.scan_on_start,
+                starting_timeout_s=args.starting_timeout,
             ),
             goal_runner=goal_runner,
         )

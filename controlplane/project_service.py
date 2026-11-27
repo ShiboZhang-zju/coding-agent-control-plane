@@ -104,6 +104,9 @@ def _task_attention_flags(task: dict) -> list[str]:
         # remedy is different — granting a tool is not the fix for a logged-out
         # Worker, and a logged-out Worker is not fixed by editing the task.
         flags.append("worker_not_authenticated")
+    if ((task.get("metadata") or {}).get("starting_stalled")
+            or _has_warning(task, "STARTING_STALLED_TIMEOUT:")):
+        flags.append("starting_stalled")
     if (task.get("queue_status") == "needs_human"
             and not flags and state == TaskState.UNKNOWN.value):
         flags.append("unknown")

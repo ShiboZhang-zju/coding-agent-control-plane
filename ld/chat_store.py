@@ -31,6 +31,8 @@ import time
 import uuid
 from typing import Any
 
+from controlplane.db import Database, UnitOfWork
+
 #: Roles a stored message may have.  ``ld`` is the assistant side; ``system``
 #: is reserved for deterministic notices (e.g. a refused action).
 ROLES = ("user", "ld", "system")
@@ -100,42 +102,51 @@ class ChatStoreError(RuntimeError):
 class LDChatStore:
     """Conversations + messages in the shared ledger file."""
 
-    def __init__(self, ledger_path):
-        self.path = str(ledger_path)
-        self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(ledger_path), timeout=15,
-                                     check_same_thread=False,
-                                     isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA busy_timeout=15000")
-        self._conn.executescript(_SCHEMA)
+    def __init__(self, ledger_path=None, *, db: Database | None = None):
+        if db is not None:
+            self._db = db
+            self._owns_db = False
+            self.path = str(db.path)
+        else:
+            if ledger_path is None:
+                raise ValueError("LDChatStore requires ledger_path or db")
+            self.path = str(ledger_path)
+            self._db = Database(
+                ledger_path, read_only=False, timeout_s=15.0,
+                busy_timeout_ms=15000,
+            )
+            self._owns_db = True
+        self._lock = self._db.lock
+        self._conn = self._db.conn
+        self._db.executescript(_SCHEMA)
         self._migrate()
 
+    @property
+    def db(self) -> Database:
+        return self._db
+
+    def transaction(self):
+        return self._db.transaction()
+
+    def uow(self) -> UnitOfWork:
+        return self._db.uow()
+
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        if self._owns_db:
+            self._db.close()
 
     def _migrate(self) -> None:
-        for table, wanted in _MIGRATIONS.items():
-            have = {row["name"] for row in
-                    self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            for column, sql_type in wanted.items():
-                if column not in have:
-                    self._conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+        with self._txn() as conn:
+            for table, wanted in _MIGRATIONS.items():
+                have = {row["name"] for row in
+                        conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                for column, sql_type in wanted.items():
+                    if column not in have:
+                        conn.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
 
-    @contextlib.contextmanager
     def _txn(self):
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield self._conn
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            else:
-                self._conn.execute("COMMIT")
+        return self._db.transaction()
 
     # ------------------------------------------------------------------ #
     # conversations

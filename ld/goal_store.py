@@ -42,6 +42,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from controlplane.db import Database, UnitOfWork
+
 GOAL_STATUSES = ("active", "waiting", "needs_human", "completed", "failed")
 
 # ``ld_goals`` lifetime budgets (M4-C reliability closure): NULL until the
@@ -149,57 +151,66 @@ class GoalLeaseLost(RuntimeError):
 class LDGoalStore:
     """Durable goal rows + two-phase decision history in the ledger file."""
 
-    def __init__(self, ledger_path, *, lease_s: float = 120.0,
+    def __init__(self, ledger_path=None, *, lease_s: float = 120.0,
                  fault_hook: Callable[[str], None] | None = None,
-                 read_only: bool = False):
+                 read_only: bool = False,
+                 db: Database | None = None):
         self._lease_s = float(lease_s)
         self._fault_hook = fault_hook
-        self._lock = threading.RLock()
-        self.path = str(ledger_path)
-        self.read_only = bool(read_only)
-        target = (Path(ledger_path).resolve().as_uri() + "?mode=ro"
-                  if self.read_only else str(ledger_path))
-        self._conn = sqlite3.connect(target, timeout=15,
-                                     check_same_thread=False,
-                                     isolation_level=None,
-                                     uri=self.read_only)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout=15000")
-        if self.read_only:
-            self._conn.execute("PRAGMA query_only=ON")
+        if db is not None:
+            if read_only and not db.read_only:
+                raise ValueError(
+                    "LDGoalStore(read_only=True) requires a read_only Database")
+            self._db = db
+            self._owns_db = False
+            self.path = str(db.path)
+            self.read_only = bool(read_only or db.read_only)
         else:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.executescript(_SCHEMA)
+            if ledger_path is None:
+                raise ValueError("LDGoalStore requires ledger_path or db")
+            self.path = str(ledger_path)
+            self.read_only = bool(read_only)
+            self._db = Database(
+                ledger_path, read_only=self.read_only,
+                timeout_s=15.0, busy_timeout_ms=15000,
+            )
+            self._owns_db = True
+        self._lock = self._db.lock
+        self._conn = self._db.conn
+        if not self.read_only:
+            self._db.executescript(_SCHEMA)
             self._migrate()
+
+    @property
+    def db(self) -> Database:
+        return self._db
+
+    def transaction(self):
+        return self._db.transaction()
+
+    def uow(self) -> UnitOfWork:
+        return self._db.uow()
 
     @property
     def lease_s(self) -> float:
         return self._lease_s
 
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        if self._owns_db:
+            self._db.close()
 
     def _migrate(self) -> None:
-        for table, wanted in _MIGRATIONS.items():
-            have = {row["name"] for row in
-                    self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            for column, sql_type in wanted.items():
-                if column not in have:
-                    self._conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+        with self._txn() as conn:
+            for table, wanted in _MIGRATIONS.items():
+                have = {row["name"] for row in
+                        conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                for column, sql_type in wanted.items():
+                    if column not in have:
+                        conn.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
 
-    @contextlib.contextmanager
     def _txn(self):
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield self._conn
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            else:
-                self._conn.execute("COMMIT")
+        return self._db.transaction()
 
     def _hook(self, point: str) -> None:
         if self._fault_hook is not None:
@@ -211,8 +222,8 @@ class LDGoalStore:
     def get_or_create(self, goal_id: str, project_id: str, goal_text: str,
                       goal_ref: str) -> dict:
         now = time.time()
-        with self._lock:
-            self._conn.execute(
+        with self._txn() as conn:
+            conn.execute(
                 "INSERT OR IGNORE INTO ld_goals (goal_id, project_id, goal_text,"
                 " goal_ref, status, decision_count, task_count, handoff_task_ids,"
                 " created_at, updated_at) VALUES (?,?,?,?, 'active', 0, 0, '[]', ?, ?)",
@@ -263,8 +274,8 @@ class LDGoalStore:
         """Atomically take the lease and a fresh fencing token, or raise."""
         owner = owner or self.default_owner()
         now = time.time()
-        with self._lock:
-            cur = self._conn.execute(
+        with self._txn() as conn:
+            cur = conn.execute(
                 "UPDATE ld_goals SET claim_owner=?, claim_until=?, "
                 "lease_token=lease_token+1, updated_at=? "
                 "WHERE goal_id=? AND (claim_until IS NULL OR claim_until < ?)",
@@ -284,8 +295,8 @@ class LDGoalStore:
         if token is not None:
             sql += " AND lease_token=?"
             args.append(token)
-        with self._lock:
-            cur = self._conn.execute(sql, args)
+        with self._txn() as conn:
+            cur = conn.execute(sql, args)
         return cur.rowcount == 1
 
     def release_lease(self, goal_id: str, owner: str, token: int | None = None) -> None:
@@ -295,8 +306,8 @@ class LDGoalStore:
         if token is not None:
             sql += " AND lease_token=?"
             args.append(token)
-        with self._lock:
-            self._conn.execute(sql, args)
+        with self._txn() as conn:
+            conn.execute(sql, args)
 
     # ------------------------------------------------------------------ #
     # fenced, transactional state transitions
@@ -366,6 +377,28 @@ class LDGoalStore:
                 " outcome, lease_token, created_at) VALUES (?,?, 'pending', ?, '{}', ?, ?)",
                 (goal_id, step, json.dumps(decision, ensure_ascii=False, default=str),
                  token, time.time()))
+
+    def attach_pending_step_task(
+        self, goal_id: str, step: int, task_id: str, token: int | None,
+    ) -> None:
+        """Bind the created WorkItem id onto a pending step inside the same UoW.
+
+        Closes the ``R-01`` window when ``TaskStore`` and ``LDGoalStore`` share
+        a :class:`Database`: the WorkItem insert and this pending-step update
+        commit or roll back atomically.
+        """
+        with self._txn() as conn:
+            self._fenced_row(conn, goal_id, token)
+            self._hook("pending_step_task_mid")
+            cur = conn.execute(
+                "UPDATE ld_goal_decisions SET outcome=? "
+                "WHERE goal_id=? AND step=? AND state='pending'",
+                (json.dumps({"task_id": task_id, "work_item_created": True},
+                            ensure_ascii=False),
+                 goal_id, step),
+            )
+            if cur.rowcount != 1:
+                raise GoalStoreError(f"goal {goal_id} step {step} is not pending")
 
     def commit_step(self, goal_id: str, step: int, outcome: dict,
                     fields: dict[str, Any], token: int | None) -> dict:

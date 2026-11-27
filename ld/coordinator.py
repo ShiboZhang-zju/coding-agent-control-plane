@@ -1448,41 +1448,63 @@ class LDCoordinator:
             if int(goal.get("task_count", 0)) + 1 > max_tasks:
                 raise RuntimeError(f"goal task budget exhausted ({max_tasks})")
             self._hook("after_model_decision")
+            task_db = getattr(self._tools.service.store, "db", None)
+            goal_db = getattr(goal_store, "db", None)
+            shared_db = (task_db if (task_db is not None and task_db is goal_db)
+                         else None)
+
+            def _submit_work_item() -> dict:
+                lease.renew_or_raise()
+                params = dict(decision.parameters)
+                params["idempotency_key"] = step_key
+                context_prereqs, task_prereqs = self._split_task_prerequisites(
+                    project_id, ref, params.get("prerequisites") or [])
+                params["prerequisites"] = context_prereqs
+                prior = self._prior_verified_task(project_id, ref)
+                if prior:
+                    record = self._tools.submit_goal_handoff(
+                        decision.project_id or "", prior["task_id"], params["task"],
+                        assertions=params.get("assertions") or [],
+                        idempotency_key=step_key,
+                        title=params.get("title") or "",
+                        tags=params.get("tags") or (),
+                        prerequisites=context_prereqs,
+                        require_verified_constraints=bool(
+                            params.get("require_verified_constraints")),
+                        target_workspace_id=params.get("workspace_id"),
+                        timeout_s=int(params.get("timeout_s") or 900),
+                        checkpoint_mode="reachable",
+                        require_checkpoint=True,
+                        metadata={"submitted_by": "ld", "ld_stage": "m4-b",
+                                  "ld_goal_ref": ref, "ld_goal_id": goal_id,
+                                  "ld_goal_step": step,
+                                  "ld_task_prerequisites": task_prereqs})
+                    result_rec = dict(record)
+                    result_rec["ld_handoff_upgrade"] = True
+                else:
+                    result_rec = self._tools.submit_project_task(
+                        decision.project_id or "", **params, goal_ref=ref)
+                self._hook("after_execute")
+                return result_rec
+
+            if shared_db is not None:
+                # Close R-01: persist the pending step, create the WorkItem and
+                # bind its task_id onto the pending step inside one atomic UoW.
+                with shared_db.transaction():
+                    if not replay:
+                        goal_store.begin_step(
+                            goal_id, step, decision.to_dict(), lease.token)
+                    self._hook("after_begin_step")
+                    out = _submit_work_item()
+                    attach = getattr(goal_store, "attach_pending_step_task", None)
+                    if callable(attach) and out.get("task_id"):
+                        attach(goal_id, step, str(out["task_id"]), lease.token)
+                return out
+
             if not replay:
                 goal_store.begin_step(goal_id, step, decision.to_dict(), lease.token)
             self._hook("after_begin_step")
-            lease.renew_or_raise()
-            params = dict(decision.parameters)
-            params["idempotency_key"] = step_key
-            context_prereqs, task_prereqs = self._split_task_prerequisites(
-                project_id, ref, params.get("prerequisites") or [])
-            params["prerequisites"] = context_prereqs
-            prior = self._prior_verified_task(project_id, ref)
-            if prior:
-                record = self._tools.submit_goal_handoff(
-                    decision.project_id or "", prior["task_id"], params["task"],
-                    assertions=params.get("assertions") or [],
-                    idempotency_key=step_key,
-                    title=params.get("title") or "",
-                    tags=params.get("tags") or (),
-                    prerequisites=context_prereqs,
-                    require_verified_constraints=bool(
-                        params.get("require_verified_constraints")),
-                    target_workspace_id=params.get("workspace_id"),
-                    timeout_s=int(params.get("timeout_s") or 900),
-                    checkpoint_mode="reachable",
-                    require_checkpoint=True,
-                    metadata={"submitted_by": "ld", "ld_stage": "m4-b",
-                              "ld_goal_ref": ref, "ld_goal_id": goal_id,
-                              "ld_goal_step": step,
-                              "ld_task_prerequisites": task_prereqs})
-                out = dict(record)
-                out["ld_handoff_upgrade"] = True
-            else:
-                out = self._tools.submit_project_task(
-                    decision.project_id or "", **params, goal_ref=ref)
-            self._hook("after_execute")
-            return out
+            return _submit_work_item()
         return executor
 
     def _split_task_prerequisites(self, project_id: str, goal_ref: str,

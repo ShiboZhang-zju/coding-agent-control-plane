@@ -196,6 +196,28 @@ class ControlPlane:
         # the registry must remain meaningful after restart.
         self.worker_instance_id = (worker_instance_id
                                    or f"{node_id}-{adapter.name}-default")
+        # Dependency-inverted callbacks invoked inside the same UnitOfWork
+        # transaction when a WorkItem transitions to a terminal state+verdict
+        # (used by LDGoalRunner to close M4C-R01 without upward imports).
+        self._terminal_hooks: list[Any] = []
+
+    def register_terminal_hook(self, hook) -> None:
+        """Register an in-transaction callback for terminal WorkItem commits."""
+        if hook not in self._terminal_hooks:
+            self._terminal_hooks.append(hook)
+
+    def _fire_terminal_hooks(self, saved: dict) -> None:
+        if not self._terminal_hooks or not saved:
+            return
+        state = saved.get("state")
+        verdict = saved.get("verdict")
+        terminal_states = {s.value for s in TaskState if s.terminal}
+        if state not in terminal_states or verdict not in (
+                Verdict.VERIFIED.value, Verdict.REJECTED.value,
+                Verdict.INCONCLUSIVE.value):
+            return
+        for hook in list(self._terminal_hooks):
+            hook(saved)
 
     # ------------------------------------------------------------------ #
     # projects / path boundary
@@ -1242,10 +1264,89 @@ class ControlPlane:
         patch = {"state": TaskState.LOST.value, "verdict": Verdict.REJECTED.value,
                  "queue_status": "complete",
                  "warnings": list(task.get("warnings") or []) + [f"LOST: {reason}"]}
-        saved = self.store.update(task["task_id"], **patch)
-        self.store.append_event(task["task_id"], "lost", {"worker_job_id": jid, "reason": reason})
+        with self.store.transaction():
+            saved = self.store.update(task["task_id"], **patch)
+            self.store.append_event(
+                task["task_id"], "lost", {"worker_job_id": jid, "reason": reason})
+            self._fire_terminal_hooks(saved)
         self._sync_project_context(saved)
         return patch
+
+    def reap_stalled_starting(
+        self, *, timeout_s: float = 900.0, now: float | None = None,
+    ) -> dict:
+        """Converge ``starting`` WorkItems with no Worker job past ``timeout_s`` (UI1-R08).
+
+        Uses an atomic conditional SQLite update inside ``BEGIN IMMEDIATE`` so
+        a task that just received a Worker job or moved to ``running`` cannot
+        be falsely killed by a concurrent watchdog sweep.
+        """
+        if timeout_s <= 0:
+            raise ValueError("starting timeout_s must be positive")
+        ts = float(time.time() if now is None else now)
+        cutoff = ts - float(timeout_s)
+        checked = 0
+        converged: list[dict] = []
+        skipped: list[dict] = []
+        for task in self.store.all():
+            if not self._belongs_to_adapter(task):
+                continue
+            if task.get("state") != TaskState.STARTING.value:
+                continue
+            if task.get("worker_job_id"):
+                continue
+            checked += 1
+            ref_ts = float(
+                task.get("started_at")
+                or task.get("dispatch_claimed_at")
+                or task.get("updated_at")
+                or task.get("created_at")
+                or 0.0
+            )
+            age_s = round(max(0.0, ts - ref_ts), 3)
+            if ref_ts > cutoff:
+                skipped.append({"task_id": task["task_id"], "age_s": age_s,
+                                "reason": "within_timeout"})
+                continue
+            warning = (
+                f"STARTING_STALLED_TIMEOUT: task stayed in starting without a "
+                f"worker job for {age_s}s (threshold={timeout_s}s); converged "
+                "to failed/needs_human"
+            )
+            with self.store.transaction():
+                updated = self.store.converge_stalled_starting(
+                    task["task_id"],
+                    cutoff_ts=cutoff,
+                    warning=warning,
+                    event_payload={
+                        "timeout_s": float(timeout_s),
+                        "age_s": age_s,
+                        "reference_ts": ref_ts,
+                        "cutoff_ts": cutoff,
+                    },
+                    now=ts,
+                )
+                if updated is not None:
+                    self._fire_terminal_hooks(updated)
+            if updated is None:
+                skipped.append({"task_id": task["task_id"], "age_s": age_s,
+                                "reason": "state_or_job_changed_concurrently"})
+                continue
+            self._sync_project_context(updated)
+            converged.append({
+                "task_id": updated["task_id"],
+                "state": updated["state"],
+                "verdict": updated["verdict"],
+                "queue_status": updated["queue_status"],
+                "age_s": age_s,
+            })
+        return {
+            "ok": True,
+            "checked": checked,
+            "count": len(converged),
+            "converged": converged,
+            "skipped": skipped,
+        }
 
     def recover_inflight(self, *, lease_ttl_s: float = DISPATCH_CLAIM_LEASE_S) -> dict:
         """Close the crash window between "intent persisted" and "job id stored".
@@ -1389,38 +1490,45 @@ class ControlPlane:
         """
         rec = self.store.get(task_id) or {}
         patch = patch if patch is not None else self._snapshot_patch(task_id, snap)
-        if not rec.get("project_id") or not snap.session_id:
-            return self.store.update(task_id, **patch)
+        with self.store.transaction():
+            if not rec.get("project_id") or not snap.session_id:
+                saved = self.store.update(task_id, **patch)
+                self._fire_terminal_hooks(saved)
+                return saved
 
-        try:
-            self.store.observe_session_reference(
-                work_item_id=task_id,
-                worker_job_id=snap.worker_job_id or "",
-                node_id=self.node_id,
-                worker_instance_id=self.worker_instance_id,
-                adapter=self.adapter.name,
-                session_id=snap.session_id)
-        except SessionBindingError as exc:
-            # Never let a conflicting snapshot's session_id overwrite the
-            # WorkItem identity: drop it from the patch so the WorkItem keeps
-            # the registry-immutable first binding.
-            patch = {key: value for key, value in patch.items()
-                     if key != "session_id"}
+            try:
+                self.store.observe_session_reference(
+                    work_item_id=task_id,
+                    worker_job_id=snap.worker_job_id or "",
+                    node_id=self.node_id,
+                    worker_instance_id=self.worker_instance_id,
+                    adapter=self.adapter.name,
+                    session_id=snap.session_id)
+            except SessionBindingError as exc:
+                # Never let a conflicting snapshot's session_id overwrite the
+                # WorkItem identity: drop it from the patch so the WorkItem keeps
+                # the registry-immutable first binding.
+                patch = {key: value for key, value in patch.items()
+                         if key != "session_id"}
+                saved = self.store.update(task_id, **patch)
+                source = self.store.attempt_for_worker_job(snap.worker_job_id or "")
+                self.store.append_event(task_id, "session_binding_conflict", {
+                    "worker_job_id": snap.worker_job_id,
+                    "session_id": snap.session_id,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "source_attempt_id": source["id"] if source else None,
+                    "source_attempt_resolved": bool(source),
+                }, attempt_id=(source["id"] if source
+                               else saved.get("current_attempt_id")))
+                final = self.store.update(
+                    task_id, queue_status="needs_human",
+                    warnings=list(saved.get("warnings") or []) + [
+                        f"SESSION_BINDING_CONFLICT:{type(exc).__name__}:{exc}"])
+                self._fire_terminal_hooks(final)
+                return final
             saved = self.store.update(task_id, **patch)
-            source = self.store.attempt_for_worker_job(snap.worker_job_id or "")
-            self.store.append_event(task_id, "session_binding_conflict", {
-                "worker_job_id": snap.worker_job_id,
-                "session_id": snap.session_id,
-                "error": f"{type(exc).__name__}: {exc}",
-                "source_attempt_id": source["id"] if source else None,
-                "source_attempt_resolved": bool(source),
-            }, attempt_id=(source["id"] if source
-                           else saved.get("current_attempt_id")))
-            return self.store.update(
-                task_id, queue_status="needs_human",
-                warnings=list(saved.get("warnings") or []) + [
-                    f"SESSION_BINDING_CONFLICT:{type(exc).__name__}:{exc}"])
-        return self.store.update(task_id, **patch)
+            self._fire_terminal_hooks(saved)
+            return saved
 
     @staticmethod
     def _queue_status_for(state: TaskState) -> str:

@@ -64,6 +64,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from controlplane.db import Database, UnitOfWork
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PATH = ROOT / ".poc-state" / "ledger.db"
 LEGACY_JSON = ROOT / ".poc-state" / "tasks.json"
@@ -363,11 +365,17 @@ class TaskStore:
     """
 
     def __init__(self, path: Path | str | None = None, *, migrate_legacy: bool = True,
-                 read_only: bool = False):
-        base = Path(path) if path else DEFAULT_PATH
-        # allow callers to pass the old *.json path
-        if base.suffix.lower() == ".json":
-            base = base.with_suffix(".db")
+                 read_only: bool = False, db: Database | None = None):
+        if db is not None:
+            if read_only and not db.read_only:
+                raise ValueError(
+                    "TaskStore(read_only=True) requires a read_only Database")
+            base = db.path
+        else:
+            base = Path(path) if path else DEFAULT_PATH
+            # allow callers to pass the old *.json path
+            if base.suffix.lower() == ".json":
+                base = base.with_suffix(".db")
         self.path = base
         # per-db marker: a shared "LEDGER_DEGRADED.txt" in .poc-state/ would
         # wrongly degrade every other test ledger in the same directory
@@ -377,75 +385,61 @@ class TaskStore:
         #: Non-empty when the degraded marker could not be written/removed. A
         #: non-empty value means the fail-closed guarantee is process-local only.
         self.degraded_marker_error = ""
-        self._lock = threading.RLock()   # parallel dispatch (T11) writes from threads
-        self.read_only = bool(read_only)
+        self.read_only = bool(read_only or (db is not None and db.read_only))
+        if db is not None:
+            self._db = db
+            self._owns_db = False
+            self._lock = db.lock
+            self._conn = db.conn
+            if self.read_only:
+                return
+            self._db.executescript(SCHEMA)
+            self._migrate_columns()
+            self._restore_degraded_state()
+            if migrate_legacy and self._is_empty():
+                self._migrate_legacy_json()
+            return
+        self._owns_db = True
         if self.read_only:
-            self._conn = self._open_read_only(base)
+            self._db = Database(base, read_only=True, timeout_s=5.0,
+                                busy_timeout_ms=5000)
+            self._lock = self._db.lock
+            self._conn = self._db.conn
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = self._open()
-        self._conn.executescript(SCHEMA)
-        self._conn.commit()
+        self._db = self._open()
+        self._lock = self._db.lock
+        self._conn = self._db.conn
+        self._db.executescript(SCHEMA)
         self._migrate_columns()
         self._restore_degraded_state()
         if migrate_legacy and self._is_empty():
             self._migrate_legacy_json()
 
+    @property
+    def db(self) -> Database:
+        """Underlying shared :class:`Database` connection manager."""
+        return self._db
+
+    def transaction(self):
+        """Re-entrant explicit SQLite transaction (``BEGIN IMMEDIATE`` / ``SAVEPOINT``)."""
+        return self._db.transaction()
+
+    def uow(self) -> UnitOfWork:
+        """Create a :class:`UnitOfWork` bound to this store's database."""
+        return self._db.uow()
+
     # ------------------------------------------------------------------ #
     # connection / corruption handling
     # ------------------------------------------------------------------ #
-    def _open(self) -> sqlite3.Connection:
+    def _open(self) -> Database:
         try:
-            conn = sqlite3.connect(str(self.path), timeout=15, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=15000")
-            ok = conn.execute("PRAGMA integrity_check").fetchone()
-            if not ok or ok[0] != "ok":
-                raise sqlite3.DatabaseError(f"integrity_check: {ok}")
-            return conn
+            return Database(self.path, read_only=False, timeout_s=15.0,
+                            busy_timeout_ms=15000, check_integrity=True)
         except sqlite3.DatabaseError as exc:
             return self._quarantine(exc)
 
-    def _open_read_only(self, base: Path) -> sqlite3.Connection:
-        """Open an existing ledger with no possibility of writing to it.
-
-        Failures are raised, never "recovered": quarantining a corrupt file
-        means truncating it, which is exactly what a read-only observer must
-        not do.  The caller (dashboard API) maps these to distinct HTTP error
-        classes instead of showing a stack trace.
-        """
-        if not base.exists():
-            raise FileNotFoundError(f"ledger does not exist: {base}")
-        uri = base.resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=5,
-                               check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        # Connection-level belt to the uri-level braces: even if a caller
-        # somehow obtained a writable handle, SQLite refuses every write.
-        conn.execute("PRAGMA query_only=ON")
-        return conn
-
-    def schema_tables(self) -> set[str]:
-        """Tables actually present in the ledger (read-only introspection)."""
-        rows = self._conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        return {row["name"] for row in rows}
-
-    def require_schema(self, required: Iterable[str]) -> None:
-        """Raise ``LedgerSchemaError`` when a required table is missing.
-
-        A ledger from a much older or unrelated build must be reported as
-        incompatible rather than silently producing empty dashboards.
-        """
-        missing = sorted(set(required) - self.schema_tables())
-        if missing:
-            raise LedgerSchemaError(
-                "ledger schema is incompatible; missing tables: "
-                + ", ".join(missing))
-
-    def _quarantine(self, exc: Exception) -> sqlite3.Connection:
+    def _quarantine(self, exc: Exception) -> Database:
         """Never silently start empty: keep a copy, truncate in place, and shout.
 
         Renaming a broken sqlite file can fail on Windows (an open handle or a
@@ -481,11 +475,27 @@ class TaskStore:
                 f"({self.degraded_marker_error}), so the dispatch ban is "
                 "process-local only and will NOT survive a restart")
         print(f"[LEDGER DEGRADED] {self.degraded_reason}", file=sys.stderr)
-        conn = sqlite3.connect(str(self.path), timeout=15, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=15000")
-        return conn
+        return Database(self.path, read_only=False, timeout_s=15.0,
+                        busy_timeout_ms=15000, check_integrity=False)
+
+    def schema_tables(self) -> set[str]:
+        """Tables actually present in the ledger (read-only introspection)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        return {row["name"] for row in rows}
+
+    def require_schema(self, required: Iterable[str]) -> None:
+        """Raise ``LedgerSchemaError`` when a required table is missing.
+
+        A ledger from a much older or unrelated build must be reported as
+        incompatible rather than silently producing empty dashboards.
+        """
+        missing = sorted(set(required) - self.schema_tables())
+        if missing:
+            raise LedgerSchemaError(
+                "ledger schema is incompatible; missing tables: "
+                + ", ".join(missing))
 
     def _write_degraded_marker(self, text: str) -> bool:
         """Persist the degraded marker. Returns True only when it is on disk.
@@ -607,7 +617,6 @@ class TaskStore:
                 "ON project_context_entries(project_id, kind, content_fingerprint)")
         except sqlite3.Error:
             pass
-        self._conn.commit()
         self._backfill_default_workspaces()
 
     def _backfill_default_workspaces(self) -> None:
@@ -623,13 +632,13 @@ class TaskStore:
                 "SELECT id, root, default_adapter FROM projects").fetchall()
         except sqlite3.Error:
             return
-        for row in rows:
-            try:
-                self._ensure_default_workspace_row(
-                    row["id"], row["root"], row["default_adapter"])
-            except sqlite3.Error:
-                continue
-        self._conn.commit()
+        with self.transaction():
+            for row in rows:
+                try:
+                    self._ensure_default_workspace_row(
+                        row["id"], row["root"], row["default_adapter"])
+                except sqlite3.Error:
+                    continue
 
     def _ensure_default_workspace_row(self, project_id: str, root: str,
                                       adapter: str | None) -> dict:
@@ -804,24 +813,24 @@ class TaskStore:
             raise ValueError(f"project root already registered as {by_root['name']}: {root}")
 
         now = time.time()
-        existing = by_name or by_root
-        if existing:
-            project_id = existing["id"]
-            self._conn.execute(
-                "UPDATE projects SET default_adapter=?, policy=?, "
-                "concurrency_limit=?, active=?, updated_at=? WHERE id=?",
-                (default_adapter, _dump(policy or {}), concurrency_limit,
-                 int(active), now, project_id))
-        else:
-            project_id = self.new_project_id()
-            self._conn.execute(
-                "INSERT INTO projects "
-                "(id, name, root, default_adapter, policy, concurrency_limit, "
-                "active, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (project_id, name, root, default_adapter, _dump(policy or {}),
-                 concurrency_limit, int(active), now, now))
-        self._ensure_default_workspace_row(project_id, root, default_adapter)
-        self._conn.commit()
+        with self.transaction() as conn:
+            existing = by_name or by_root
+            if existing:
+                project_id = existing["id"]
+                conn.execute(
+                    "UPDATE projects SET default_adapter=?, policy=?, "
+                    "concurrency_limit=?, active=?, updated_at=? WHERE id=?",
+                    (default_adapter, _dump(policy or {}), concurrency_limit,
+                     int(active), now, project_id))
+            else:
+                project_id = self.new_project_id()
+                conn.execute(
+                    "INSERT INTO projects "
+                    "(id, name, root, default_adapter, policy, concurrency_limit, "
+                    "active, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (project_id, name, root, default_adapter, _dump(policy or {}),
+                     concurrency_limit, int(active), now, now))
+            self._ensure_default_workspace_row(project_id, root, default_adapter)
         row = self._conn.execute(
             "SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
         return self._row_to_project(row)
@@ -847,13 +856,12 @@ class TaskStore:
     @_synchronized
     def set_project_active(self, project_id: str, active: bool) -> dict:
         self.assert_writable("set_project_active")
-        cur = self._conn.execute(
-            "UPDATE projects SET active=?, updated_at=? WHERE id=?",
-            (int(active), time.time(), project_id))
-        if cur.rowcount != 1:
-            self._conn.rollback()
-            raise KeyError(f"no project {project_id}")
-        self._conn.commit()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE projects SET active=?, updated_at=? WHERE id=?",
+                (int(active), time.time(), project_id))
+            if cur.rowcount != 1:
+                raise KeyError(f"no project {project_id}")
         row = self._conn.execute(
             "SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
         return self._row_to_project(row)
@@ -867,9 +875,9 @@ class TaskStore:
         project = self.get_project(project_id)
         if not project:
             raise KeyError(f"no project {project_id}")
-        row = self._ensure_default_workspace_row(
-            project_id, project["root"], project.get("default_adapter"))
-        self._conn.commit()
+        with self.transaction():
+            row = self._ensure_default_workspace_row(
+                project_id, project["root"], project.get("default_adapter"))
         return self._row_to_workspace(row)
 
     @_synchronized
@@ -891,29 +899,29 @@ class TaskStore:
         caps = {"execution": "local" if node_id == "local" else "declared",
                 "remote_dispatch": False, **(capabilities or {})}
         now = time.time()
-        existing = self._conn.execute(
-            "SELECT * FROM workspaces WHERE project_id=? AND node_id=? AND local_root=?",
-            (project_id, node_id, local_root)).fetchone()
-        if existing:
-            self._conn.execute(
-                "UPDATE workspaces SET adapter=?, capabilities=?, active=?, updated_at=?"
-                " WHERE id=?",
-                (adapter, _dump(caps), int(active), now, existing["id"]))
-            workspace_id = existing["id"]
-        else:
-            workspace_id = "ws-" + uuid.uuid4().hex[:10]
-            self._conn.execute(
-                "INSERT INTO workspaces (id, project_id, node_id, local_root, adapter,"
-                " capabilities, is_default, active, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (workspace_id, project_id, node_id, local_root, adapter, _dump(caps),
-                 0, int(active), now, now))
-        if is_default:
-            self._conn.execute(
-                "UPDATE workspaces SET is_default=0 WHERE project_id=?", (project_id,))
-            self._conn.execute(
-                "UPDATE workspaces SET is_default=1 WHERE id=?", (workspace_id,))
-        self._conn.commit()
+        with self.transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM workspaces WHERE project_id=? AND node_id=? AND local_root=?",
+                (project_id, node_id, local_root)).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE workspaces SET adapter=?, capabilities=?, active=?, updated_at=?"
+                    " WHERE id=?",
+                    (adapter, _dump(caps), int(active), now, existing["id"]))
+                workspace_id = existing["id"]
+            else:
+                workspace_id = "ws-" + uuid.uuid4().hex[:10]
+                conn.execute(
+                    "INSERT INTO workspaces (id, project_id, node_id, local_root, adapter,"
+                    " capabilities, is_default, active, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (workspace_id, project_id, node_id, local_root, adapter, _dump(caps),
+                     0, int(active), now, now))
+            if is_default:
+                conn.execute(
+                    "UPDATE workspaces SET is_default=0 WHERE project_id=?", (project_id,))
+                conn.execute(
+                    "UPDATE workspaces SET is_default=1 WHERE id=?", (workspace_id,))
         row = self._conn.execute(
             "SELECT * FROM workspaces WHERE id=?", (workspace_id,)).fetchone()
         return self._row_to_workspace(row)
@@ -1091,27 +1099,26 @@ class TaskStore:
             if mismatches:
                 raise SessionBindingConflict(
                     f"attempt {attempt_id} already has another session binding: {mismatches}")
-            self._conn.execute(
-                "UPDATE session_references SET updated_at=? WHERE id=?",
-                (now, existing["id"]))
-            self._conn.commit()
+            with self.transaction() as conn:
+                conn.execute(
+                    "UPDATE session_references SET updated_at=? WHERE id=?",
+                    (now, existing["id"]))
             row = self._conn.execute(
                 "SELECT * FROM session_references WHERE id=?", (existing["id"],)).fetchone()
             return dict(row)
 
         ref_id = "sr-" + uuid.uuid4().hex[:10]
         try:
-            self._conn.execute(
-                "INSERT INTO session_references (id, project_id, workspace_id, node_id,"
-                " worker_instance_id, adapter, session_id, work_item_id, attempt_id,"
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (ref_id, project_id, workspace_id, node_id, worker_instance_id,
-                 adapter, session_id, work_item_id, attempt_id, now, now))
-            self._conn.commit()
+            with self.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO session_references (id, project_id, workspace_id, node_id,"
+                    " worker_instance_id, adapter, session_id, work_item_id, attempt_id,"
+                    " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (ref_id, project_id, workspace_id, node_id, worker_instance_id,
+                     adapter, session_id, work_item_id, attempt_id, now, now))
         except sqlite3.IntegrityError:
             # Another process may have won the unique-attempt race.  Re-read and
             # apply the same immutable comparison instead of silently accepting it.
-            self._conn.rollback()
             raced = self._conn.execute(
                 "SELECT * FROM session_references WHERE attempt_id=? "
                 "ORDER BY created_at ASC LIMIT 1", (attempt_id,)).fetchone()
@@ -1272,43 +1279,43 @@ class TaskStore:
         }
         cols = ", ".join(COLUMNS)
         marks = ", ".join(f":{c}" for c in COLUMNS)
-        self._conn.execute(f"INSERT INTO work_items ({cols}) VALUES ({marks})", values)
-        self._conn.commit()
-        job_id = record.get("worker_job_id")
-        if job_id:
-            self.add_attempt(task_id, job_id, reason="dispatch")
+        with self.transaction() as conn:
+            conn.execute(f"INSERT INTO work_items ({cols}) VALUES ({marks})", values)
+            job_id = record.get("worker_job_id")
+            if job_id:
+                self.add_attempt(task_id, job_id, reason="dispatch")
         return self.get(task_id) or record
 
     @_synchronized
     def update(self, task_id: str, **patch: Any) -> dict:
         job_id = patch.pop("worker_job_id", "__keep__")
-        row = self._conn.execute("SELECT * FROM work_items WHERE id=?", (task_id,)).fetchone()
-        if row is None:
-            self.create({"task_id": task_id, **patch})
-        sets, values = [], {}
-        for key, value in patch.items():
-            if key in JSON_FIELDS:
-                col = key
-                values[col] = _dump(value)
-            elif key in COLUMNS:
-                col = key
-                values[col] = value
-            else:
-                continue
-            sets.append(f"{col} = :{col}")
-        values["updated_at"] = time.time()
-        sets.append("updated_at = :updated_at")
-        values["id"] = task_id
-        if sets:
-            self._conn.execute(f"UPDATE work_items SET {', '.join(sets)} WHERE id = :id", values)
-            self._conn.commit()
-        if job_id != "__keep__" and job_id:
-            current = self.get(task_id)
-            if not current or current.get("worker_job_id") != job_id:
-                # Approval-gated dispatch pre-creates an attempt so the approval
-                # reservation has a durable owner before a Worker job id exists.
-                if not self.bind_attempt_job(task_id, job_id):
-                    self.add_attempt(task_id, job_id, reason="state-change")
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM work_items WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                self.create({"task_id": task_id, **patch})
+            sets, values = [], {}
+            for key, value in patch.items():
+                if key in JSON_FIELDS:
+                    col = key
+                    values[col] = _dump(value)
+                elif key in COLUMNS:
+                    col = key
+                    values[col] = value
+                else:
+                    continue
+                sets.append(f"{col} = :{col}")
+            values["updated_at"] = time.time()
+            sets.append("updated_at = :updated_at")
+            values["id"] = task_id
+            if sets:
+                conn.execute(f"UPDATE work_items SET {', '.join(sets)} WHERE id = :id", values)
+            if job_id != "__keep__" and job_id:
+                current = self.get(task_id)
+                if not current or current.get("worker_job_id") != job_id:
+                    # Approval-gated dispatch pre-creates an attempt so the approval
+                    # reservation has a durable owner before a Worker job id exists.
+                    if not self.bind_attempt_job(task_id, job_id):
+                        self.add_attempt(task_id, job_id, reason="state-change")
         return self.get(task_id) or {}
 
     @_synchronized
@@ -1368,15 +1375,13 @@ class TaskStore:
         """
         if concurrency_limit <= 0:
             return None
-        try:
-            self._conn.execute("BEGIN IMMEDIATE")
-            active = self._conn.execute(
+        with self.transaction() as conn:
+            active = conn.execute(
                 "SELECT COUNT(*) FROM work_items WHERE adapter=? "
                 "AND queue_status IN ('dispatching','running')", (adapter,)).fetchone()
             if int(active[0] if active else 0) >= concurrency_limit:
-                self._conn.rollback()
                 return None
-            rows = self._conn.execute(
+            rows = conn.execute(
                 "SELECT id, project_id FROM work_items "
                 "WHERE adapter=? AND queue_status='ready' "
                 "ORDER BY priority DESC, created_at ASC", (adapter,)).fetchall()
@@ -1384,12 +1389,12 @@ class TaskStore:
             for row in rows:
                 project_id = row["project_id"]
                 if project_id:
-                    project = self._conn.execute(
+                    project = conn.execute(
                         "SELECT active, concurrency_limit FROM projects WHERE id=?",
                         (project_id,)).fetchone()
                     if not project or not bool(project["active"]):
                         continue
-                    project_active = self._conn.execute(
+                    project_active = conn.execute(
                         "SELECT COUNT(*) FROM work_items WHERE project_id=? "
                         "AND queue_status IN ('dispatching','running')",
                         (project_id,)).fetchone()
@@ -1399,22 +1404,17 @@ class TaskStore:
                 selected = row
                 break
             if not selected:
-                self._conn.rollback()
                 return None
             claimed_at = time.time()
-            cur = self._conn.execute(
+            cur = conn.execute(
                 "UPDATE work_items SET queue_status='dispatching', "
                 "dispatch_claim_owner=?, dispatch_claimed_at=?, updated_at=? "
                 "WHERE id=? AND queue_status='ready'",
                 (owner, claimed_at, claimed_at, selected["id"]))
             if cur.rowcount != 1:
-                self._conn.rollback()
                 return None
-            self._conn.commit()
-            return self.get(selected["id"])
-        except Exception:
-            self._conn.rollback()
-            raise
+            claimed_id = selected["id"]
+        return self.get(claimed_id)
 
     @_synchronized
     def promote_deferred_queue(self, task_id: str, from_status: str,
@@ -1429,33 +1429,116 @@ class TaskStore:
         whether this caller won it.
         """
         self.assert_writable("promote_deferred_queue")
-        cur = self._conn.execute(
-            "UPDATE work_items SET queue_status=?, dispatch_claim_owner=NULL,"
-            " dispatch_claimed_at=NULL, updated_at=? "
-            "WHERE id=? AND queue_status=?",
-            (to_status, time.time(), task_id, from_status))
-        self._conn.commit()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE work_items SET queue_status=?, dispatch_claim_owner=NULL,"
+                " dispatch_claimed_at=NULL, updated_at=? "
+                "WHERE id=? AND queue_status=?",
+                (to_status, time.time(), task_id, from_status))
         return cur.rowcount == 1
 
     @_synchronized
     def release_approved_queue(self, digest: str) -> int:
         """Make approved, content-bound queued work eligible for dispatch."""
-        cur = self._conn.execute(
-            "UPDATE work_items SET queue_status='ready', updated_at=? "
-            "WHERE task_digest=? AND queue_status='needs_approval'",
-            (time.time(), digest))
-        self._conn.commit()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE work_items SET queue_status='ready', updated_at=? "
+                "WHERE task_digest=? AND queue_status='needs_approval'",
+                (time.time(), digest))
         return cur.rowcount
 
     @_synchronized
+    def converge_stalled_starting(
+        self,
+        task_id: str,
+        *,
+        cutoff_ts: float,
+        warning: str,
+        event_payload: dict | None = None,
+        now: float | None = None,
+    ) -> dict | None:
+        """Conditionally converge a stalled ``starting`` task with no Worker job.
+
+        Atomic inside ``BEGIN IMMEDIATE``: only transitions when the row is
+        *still* ``state='starting'``, has NO non-empty ``worker_job_id`` bound
+        on any attempt (preventing a race against a Worker job that just
+        started), and its reference timestamp is at or before ``cutoff_ts``.
+        Returns the updated record when converged, or ``None`` otherwise.
+        """
+        self.assert_writable("converge_stalled_starting")
+        ts = float(time.time() if now is None else now)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM work_items WHERE id=?", (task_id,)
+            ).fetchone()
+            if row is None or row["state"] != "starting":
+                return None
+            bound = conn.execute(
+                "SELECT 1 FROM attempts WHERE work_item_id=? "
+                "AND worker_job_id IS NOT NULL AND TRIM(worker_job_id) != '' "
+                "LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if bound is not None:
+                return None
+            ref_ts = (
+                row["started_at"]
+                or row["dispatch_claimed_at"]
+                or row["updated_at"]
+                or row["created_at"]
+                or 0.0
+            )
+            if float(ref_ts) > float(cutoff_ts):
+                return None
+            warnings = _load(row["warnings"], [])
+            if warning not in warnings:
+                warnings = [*warnings, warning]
+            metadata = _load(row["metadata"], {})
+            metadata = {
+                **metadata,
+                "starting_stalled": True,
+                "starting_stalled_at": ts,
+            }
+            cur = conn.execute(
+                "UPDATE work_items "
+                "SET state='failed', verdict='rejected', queue_status='needs_human', "
+                "    finished_at=?, updated_at=?, dispatch_claim_owner=NULL, "
+                "    dispatch_claimed_at=NULL, warnings=?, metadata=? "
+                "WHERE id=? AND state='starting' "
+                "  AND COALESCE(started_at, dispatch_claimed_at, updated_at, created_at, 0) <= ? "
+                "  AND NOT EXISTS ("
+                "      SELECT 1 FROM attempts "
+                "      WHERE work_item_id=work_items.id "
+                "        AND worker_job_id IS NOT NULL AND TRIM(worker_job_id) != ''"
+                "  )",
+                (ts, ts, _dump(warnings), _dump(metadata), task_id, float(cutoff_ts)),
+            )
+            if cur.rowcount != 1:
+                return None
+            attempt_id = row["current_attempt_id"]
+            if attempt_id:
+                conn.execute(
+                    "UPDATE attempts SET state='failed', ended_at=? "
+                    "WHERE id=? AND ended_at IS NULL",
+                    (ts, attempt_id),
+                )
+            conn.execute(
+                "INSERT INTO events (work_item_id, attempt_id, type, payload, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (task_id, attempt_id, "starting_stalled_timeout",
+                 _dump(event_payload or {}), ts),
+            )
+        return self.get(task_id)
+
+    @_synchronized
     def clear(self) -> None:
-        for table in ("approvals", "evidence", "events", "attempts",
-                      "session_references", "workspaces",
-                      "context_update_receipts",
-                      "project_context_revisions", "project_context_entries",
-                      "project_context_state", "work_items", "projects"):
-            self._conn.execute(f"DELETE FROM {table}")
-        self._conn.commit()
+        with self.transaction() as conn:
+            for table in ("approvals", "evidence", "events", "attempts",
+                          "session_references", "workspaces",
+                          "context_update_receipts",
+                          "project_context_revisions", "project_context_entries",
+                          "project_context_state", "work_items", "projects"):
+                conn.execute(f"DELETE FROM {table}")
 
     # ------------------------------------------------------------------ #
     # attempts / events / evidence / approvals
@@ -1471,13 +1554,13 @@ class TaskStore:
             "reason": reason,
             "created_at": time.time(),
         }
-        self._conn.execute(
-            "INSERT INTO attempts (id, work_item_id, worker_job_id, state, reason, created_at)"
-            " VALUES (:id, :work_item_id, :worker_job_id, :state, :reason, :created_at)", attempt)
-        self._conn.execute(
-            "UPDATE work_items SET current_attempt_id=?, updated_at=? WHERE id=?",
-            (attempt["id"], time.time(), task_id))
-        self._conn.commit()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO attempts (id, work_item_id, worker_job_id, state, reason, created_at)"
+                " VALUES (:id, :work_item_id, :worker_job_id, :state, :reason, :created_at)", attempt)
+            conn.execute(
+                "UPDATE work_items SET current_attempt_id=?, updated_at=? WHERE id=?",
+                (attempt["id"], time.time(), task_id))
         return attempt
 
     @_synchronized
@@ -1487,11 +1570,11 @@ class TaskStore:
         attempt_id = rec.get("current_attempt_id")
         if not attempt_id:
             return False
-        cur = self._conn.execute(
-            "UPDATE attempts SET worker_job_id=? "
-            "WHERE id=? AND worker_job_id IS NULL",
-            (worker_job_id, attempt_id))
-        self._conn.commit()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE attempts SET worker_job_id=? "
+                "WHERE id=? AND worker_job_id IS NULL",
+                (worker_job_id, attempt_id))
         return cur.rowcount == 1
 
     @_synchronized
@@ -1518,26 +1601,26 @@ class TaskStore:
 
     @_synchronized
     def close_attempt(self, attempt_id: str, state: str) -> None:
-        self._conn.execute("UPDATE attempts SET state=?, ended_at=? WHERE id=?",
-                           (state, time.time(), attempt_id))
-        self._conn.commit()
+        with self.transaction() as conn:
+            conn.execute("UPDATE attempts SET state=?, ended_at=? WHERE id=?",
+                         (state, time.time(), attempt_id))
 
     @_synchronized
     def mark_attempt(self, attempt_id: str, state: str) -> None:
         """Set an attempt's state without ending it (e.g. `dispatched`,
         `dispatch_unknown`): the outcome is known, the attempt is still open."""
-        self._conn.execute("UPDATE attempts SET state=? WHERE id=?",
-                           (state, attempt_id))
-        self._conn.commit()
+        with self.transaction() as conn:
+            conn.execute("UPDATE attempts SET state=? WHERE id=?",
+                         (state, attempt_id))
 
     @_synchronized
     def append_event(self, task_id: str, type_: str, payload: dict | None = None,
                      attempt_id: str | None = None) -> None:
-        self._conn.execute(
-            "INSERT INTO events (work_item_id, attempt_id, type, payload, created_at)"
-            " VALUES (?,?,?,?,?)",
-            (task_id, attempt_id, type_, _dump(payload or {}), time.time()))
-        self._conn.commit()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO events (work_item_id, attempt_id, type, payload, created_at)"
+                " VALUES (?,?,?,?,?)",
+                (task_id, attempt_id, type_, _dump(payload or {}), time.time()))
 
     @_synchronized
     def events(self, task_id: str, limit: int = 100) -> list[dict]:
@@ -1551,12 +1634,13 @@ class TaskStore:
             out.append(d)
         return out
 
+    @_synchronized
     def add_evidence(self, task_id: str, kind: str, payload: dict,
                      attempt_id: str | None = None) -> None:
-        self._conn.execute(
-            "INSERT INTO evidence (work_item_id, attempt_id, kind, payload, created_at)"
-            " VALUES (?,?,?,?,?)", (task_id, attempt_id, kind, _dump(payload), time.time()))
-        self._conn.commit()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO evidence (work_item_id, attempt_id, kind, payload, created_at)"
+                " VALUES (?,?,?,?,?)", (task_id, attempt_id, kind, _dump(payload), time.time()))
 
     @_synchronized
     def evidence(self, task_id: str, limit: int | None = None) -> list[dict]:
@@ -1590,10 +1674,10 @@ class TaskStore:
         rec = {"work_item_id": task_id, "attempt_id": attempt_id,
                "requested_at": requested_at or time.time(), "decision": decision,
                "decided_at": time.time(), "note": note}
-        self._conn.execute(
-            "INSERT INTO approvals (work_item_id, attempt_id, requested_at, decision, decided_at, note)"
-            " VALUES (:work_item_id, :attempt_id, :requested_at, :decision, :decided_at, :note)", rec)
-        self._conn.commit()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO approvals (work_item_id, attempt_id, requested_at, decision, decided_at, note)"
+                " VALUES (:work_item_id, :attempt_id, :requested_at, :decision, :decided_at, :note)", rec)
         return rec
 
     @_synchronized
@@ -1616,11 +1700,11 @@ class TaskStore:
                "decision": "pending", "decided_at": None, "note": note,
                "digest": digest, "scope": _dump(scope),
                "consumed_at": None, "consumed_by": None}
-        cur = self._conn.execute(
-            "INSERT INTO approvals (work_item_id, attempt_id, requested_at, decision,"
-            " decided_at, note, digest, scope) VALUES (:work_item_id, :attempt_id,"
-            " :requested_at, :decision, :decided_at, :note, :digest, :scope)", rec)
-        self._conn.commit()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO approvals (work_item_id, attempt_id, requested_at, decision,"
+                " decided_at, note, digest, scope) VALUES (:work_item_id, :attempt_id,"
+                " :requested_at, :decision, :decided_at, :note, :digest, :scope)", rec)
         rec["id"] = cur.lastrowid
         return rec
 
@@ -1634,11 +1718,11 @@ class TaskStore:
         if expect_digest:
             sql += " AND digest=?"
             args.append(expect_digest)
-        cur = self._conn.execute(sql, args)
-        self._conn.commit()
-        if cur.rowcount != 1:
-            return None
-        row = self._conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        with self.transaction() as conn:
+            cur = conn.execute(sql, args)
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
         return dict(row) if row else None
 
     @_synchronized
@@ -1668,52 +1752,52 @@ class TaskStore:
     @_synchronized
     def reserve_approval(self, digest: str, attempt_id: str) -> dict | None:
         """Atomically reserve one approved digest for one dispatch attempt."""
-        row = self._conn.execute(
-            "SELECT * FROM approvals WHERE digest=? AND decision='approved'"
-            " AND consumed_at IS NULL AND reserved_at IS NULL "
-            "ORDER BY id DESC LIMIT 1", (digest,)).fetchone()
-        if not row:
-            return None
-        now = time.time()
-        cur = self._conn.execute(
-            "UPDATE approvals SET reserved_by=?, reserved_at=? "
-            "WHERE id=? AND reserved_at IS NULL AND consumed_at IS NULL",
-            (attempt_id, now, row["id"]))
-        self._conn.commit()
-        if cur.rowcount != 1:
-            return None
-        out = dict(row)
-        out.update(reserved_by=attempt_id, reserved_at=now)
-        return out
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM approvals WHERE digest=? AND decision='approved'"
+                " AND consumed_at IS NULL AND reserved_at IS NULL "
+                "ORDER BY id DESC LIMIT 1", (digest,)).fetchone()
+            if not row:
+                return None
+            now = time.time()
+            cur = conn.execute(
+                "UPDATE approvals SET reserved_by=?, reserved_at=? "
+                "WHERE id=? AND reserved_at IS NULL AND consumed_at IS NULL",
+                (attempt_id, now, row["id"]))
+            if cur.rowcount != 1:
+                return None
+            out = dict(row)
+            out.update(reserved_by=attempt_id, reserved_at=now)
+            return out
 
     @_synchronized
     def consume_reserved(self, approval_id: int, attempt_id: str,
                          worker_job_id: str | None) -> bool:
         """Consume a reservation; only its owning attempt may do so."""
-        cur = self._conn.execute(
-            "UPDATE approvals SET consumed_at=?, consumed_by=? "
-            "WHERE id=? AND reserved_by=? AND consumed_at IS NULL",
-            (time.time(), worker_job_id or attempt_id, approval_id, attempt_id))
-        self._conn.commit()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE approvals SET consumed_at=?, consumed_by=? "
+                "WHERE id=? AND reserved_by=? AND consumed_at IS NULL",
+                (time.time(), worker_job_id or attempt_id, approval_id, attempt_id))
         return cur.rowcount == 1
 
     @_synchronized
     def release_reservation(self, approval_id: int, attempt_id: str) -> bool:
         """Release only after it is proven that no Worker job was created."""
-        cur = self._conn.execute(
-            "UPDATE approvals SET reserved_by=NULL, reserved_at=NULL "
-            "WHERE id=? AND reserved_by=? AND consumed_at IS NULL",
-            (approval_id, attempt_id))
-        self._conn.commit()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE approvals SET reserved_by=NULL, reserved_at=NULL "
+                "WHERE id=? AND reserved_by=? AND consumed_at IS NULL",
+                (approval_id, attempt_id))
         return cur.rowcount == 1
 
     @_synchronized
     def consume_approval(self, approval_id: int, attempt_id: str | None) -> bool:
         """Single-use: returns False if it was already consumed (race-safe)."""
-        cur = self._conn.execute(
-            "UPDATE approvals SET consumed_at=?, consumed_by=? WHERE id=? AND consumed_at IS NULL",
-            (time.time(), attempt_id, approval_id))
-        self._conn.commit()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE approvals SET consumed_at=?, consumed_by=? WHERE id=? AND consumed_at IS NULL",
+                (time.time(), attempt_id, approval_id))
         return cur.rowcount == 1
 
     # ------------------------------------------------------------------ #
@@ -1759,21 +1843,21 @@ class TaskStore:
         self.assert_writable("insert_context_entry")
         now = time.time()
         entry_id = entry.get("id") or ("ctx-" + uuid.uuid4().hex[:12])
-        version = self._bump_context_version(entry["project_id"])
         lifecycle = entry.get("lifecycle_status") or "active"
         superseded_by = entry.get("superseded_by") or None
         fingerprint = entry.get("content_fingerprint") or ""
-        self._conn.execute(
-            "INSERT INTO project_context_entries (id, project_id, kind, title, body,"
-            " tags, verification, security_domain, source, evidence_refs, version,"
-            " created_at, updated_at, lifecycle_status, superseded_by,"
-            " content_fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (entry_id, entry["project_id"], entry["kind"], entry["title"],
-             entry["body"], _dump(entry.get("tags") or []),
-             entry["verification"], entry["security_domain"],
-             entry.get("source") or "", _dump(entry.get("evidence_refs") or []),
-             version, now, now, lifecycle, superseded_by, fingerprint))
-        self._conn.commit()
+        with self.transaction() as conn:
+            version = self._bump_context_version(entry["project_id"])
+            conn.execute(
+                "INSERT INTO project_context_entries (id, project_id, kind, title, body,"
+                " tags, verification, security_domain, source, evidence_refs, version,"
+                " created_at, updated_at, lifecycle_status, superseded_by,"
+                " content_fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (entry_id, entry["project_id"], entry["kind"], entry["title"],
+                 entry["body"], _dump(entry.get("tags") or []),
+                 entry["verification"], entry["security_domain"],
+                 entry.get("source") or "", _dump(entry.get("evidence_refs") or []),
+                 version, now, now, lifecycle, superseded_by, fingerprint))
         return self.get_context_entry(entry_id) or {}
 
     @_synchronized
@@ -1841,15 +1925,13 @@ class TaskStore:
         successful CAS always leaves an auditable snapshot of the previous state.
         """
         self.assert_writable("update_context_entry")
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = self._conn.execute(
+        with self.transaction() as conn:
+            row = conn.execute(
                 "SELECT * FROM project_context_entries WHERE id=?",
                 (entry_id,)).fetchone()
             if not row:
                 raise KeyError(f"no context entry {entry_id}")
             if int(row["version"]) != int(expected_version):
-                self._conn.rollback()
                 return None
             previous = self._row_to_context_entry(row)
             allowed = {"kind", "title", "body", "tags", "verification",
@@ -1872,23 +1954,17 @@ class TaskStore:
             values["updated_at"] = now
             values["id"] = entry_id
             sets += ["version = :version", "updated_at = :updated_at"]
-            cur = self._conn.execute(
+            cur = conn.execute(
                 f"UPDATE project_context_entries SET {', '.join(sets)} "
                 "WHERE id = :id AND version = :expected",
                 {**values, "expected": expected_version})
             if cur.rowcount != 1:
-                self._conn.rollback()
                 return None
-            self._conn.execute(
+            conn.execute(
                 "INSERT INTO project_context_revisions (entry_id, project_id, version,"
                 " snapshot, changed_at, changed_by, note) VALUES (?,?,?,?,?,?,?)",
                 (entry_id, row["project_id"], expected_version, _dump(previous),
                  now, changed_by, note))
-            self._conn.commit()
-        except BaseException:
-            if self._conn.in_transaction:
-                self._conn.rollback()
-            raise
         return self.get_context_entry(entry_id)
 
     @_synchronized
@@ -1920,41 +1996,34 @@ class TaskStore:
         """
         self.assert_writable("claim_context_update")
         now = time.time()
-        try:
-            self._conn.execute("BEGIN IMMEDIATE")
-            row = self._conn.execute(
+        with self.transaction() as conn:
+            row = conn.execute(
                 "SELECT * FROM context_update_receipts WHERE idempotency_key=?",
                 (idempotency_key,)).fetchone()
             if row:
                 current = self._row_to_context_update_receipt(row)
                 if current["status"] in ("applied", "needs_merge", "skipped"):
-                    self._conn.commit()
                     return {**current, "claimed": False, "replayed": True}
                 age = now - float(current.get("updated_at") or 0)
                 if (current["status"] == "processing"
                         and current.get("owner") != owner and age < lease_s):
-                    self._conn.commit()
                     return {**current, "claimed": False, "replayed": False,
                             "busy": True, "claim_age_s": round(age, 3)}
-                self._conn.execute(
+                conn.execute(
                     "UPDATE context_update_receipts SET status='processing', owner=?, "
                     "updated_at=? WHERE idempotency_key=?",
                     (owner, now, idempotency_key))
             else:
-                self._conn.execute(
+                conn.execute(
                     "INSERT INTO context_update_receipts "
                     "(idempotency_key, project_id, work_item_id, attempt_id, "
                     "entry_kind, entry_title, entry_id, status, owner, payload, "
                     "created_at, updated_at) VALUES (?,?,?,?,?,?,NULL,'processing',?,NULL,?,?)",
                     (idempotency_key, project_id, work_item_id, attempt_id,
                      entry_kind, entry_title, owner, now, now))
-            self._conn.commit()
-        except Exception:
-            self._conn.rollback()
-            raise
-        claimed = self._conn.execute(
-            "SELECT * FROM context_update_receipts WHERE idempotency_key=?",
-            (idempotency_key,)).fetchone()
+            claimed = conn.execute(
+                "SELECT * FROM context_update_receipts WHERE idempotency_key=?",
+                (idempotency_key,)).fetchone()
         return {**self._row_to_context_update_receipt(claimed),
                 "claimed": True, "replayed": False}
 
@@ -1965,36 +2034,36 @@ class TaskStore:
         if status not in ("applied", "needs_merge", "skipped"):
             raise ValueError(f"invalid context update status: {status}")
         now = time.time()
-        cur = self._conn.execute(
-            "UPDATE context_update_receipts SET status=?, entry_id=?, payload=?, "
-            "owner=NULL, updated_at=? WHERE idempotency_key=? AND owner=? "
-            "AND status='processing'",
-            (status, entry_id, _dump(payload or {}), now, idempotency_key, owner))
-        self._conn.commit()
-        if cur.rowcount != 1:
-            row = self._conn.execute(
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE context_update_receipts SET status=?, entry_id=?, payload=?, "
+                "owner=NULL, updated_at=? WHERE idempotency_key=? AND owner=? "
+                "AND status='processing'",
+                (status, entry_id, _dump(payload or {}), now, idempotency_key, owner))
+            if cur.rowcount != 1:
+                row = conn.execute(
+                    "SELECT * FROM context_update_receipts WHERE idempotency_key=?",
+                    (idempotency_key,)).fetchone()
+                if not row:
+                    raise KeyError(f"no context update receipt {idempotency_key}")
+                current = self._row_to_context_update_receipt(row)
+                if current["status"] not in ("applied", "needs_merge", "skipped"):
+                    raise RuntimeError(
+                        f"context update claim {idempotency_key} is no longer owned by {owner}")
+                return current
+            row = conn.execute(
                 "SELECT * FROM context_update_receipts WHERE idempotency_key=?",
                 (idempotency_key,)).fetchone()
-            if not row:
-                raise KeyError(f"no context update receipt {idempotency_key}")
-            current = self._row_to_context_update_receipt(row)
-            if current["status"] not in ("applied", "needs_merge", "skipped"):
-                raise RuntimeError(
-                    f"context update claim {idempotency_key} is no longer owned by {owner}")
-            return current
-        row = self._conn.execute(
-            "SELECT * FROM context_update_receipts WHERE idempotency_key=?",
-            (idempotency_key,)).fetchone()
         return self._row_to_context_update_receipt(row)
 
     @_synchronized
     def fail_context_update(self, idempotency_key: str, *, owner: str,
                             error: str) -> None:
-        self._conn.execute(
-            "UPDATE context_update_receipts SET status='failed', owner=NULL, "
-            "payload=?, updated_at=? WHERE idempotency_key=? AND owner=?",
-            (_dump({"error": error}), time.time(), idempotency_key, owner))
-        self._conn.commit()
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE context_update_receipts SET status='failed', owner=NULL, "
+                "payload=?, updated_at=? WHERE idempotency_key=? AND owner=?",
+                (_dump({"error": error}), time.time(), idempotency_key, owner))
 
     @_synchronized
     def context_update_receipts(self, work_item_id: str) -> list[dict]:
@@ -2023,7 +2092,5 @@ class TaskStore:
         return entry
 
     def close(self) -> None:
-        try:
-            self._conn.close()
-        except Exception:
-            pass
+        if self._owns_db:
+            self._db.close()
