@@ -108,11 +108,22 @@ def test_unknown_state_keeps_raw_value_and_is_marked():
     assert out["caseKnown"] is True and out["caseText"] == "执行成功"
 
 
+def _frontend_js_source() -> str:
+    """Concatenate all frontend JS modules (excluding i18n.js dictionary)."""
+    static_dir = ROOT / "dashboard" / "static"
+    parts = [
+        js_file.read_text(encoding="utf-8")
+        for js_file in sorted(static_dir.glob("*.js"))
+        if js_file.name != "i18n.js"
+    ]
+    return "\n".join(parts)
+
+
 def test_status_logic_still_uses_raw_enums():
     """中文化不得改动状态判断：DANGER/WARN 列表与比较仍是英文枚举。"""
-    src = APP.read_text(encoding="utf-8")
-    assert 'const DANGER_STATES = ["failed", "lost", "dispatch_unknown", "unknown", "cancelled"];' in src
-    assert 'const WARN_STATES = ["waiting_for_approval", "needs_approval", "needs_human"];' in src
+    src = _frontend_js_source()
+    assert 'export const DANGER_STATES = ["failed", "lost", "dispatch_unknown", "unknown", "cancelled"];' in src
+    assert 'export const WARN_STATES = ["waiting_for_approval", "needs_approval", "needs_human"];' in src
     # 关键判断点仍是原始枚举比较。
     assert 'goal.status === "needs_human"' in src
     assert 'goal.status === "completed"' in src
@@ -128,7 +139,7 @@ def test_app_never_rewrites_status_values_it_receives():
     用正则而不是子串，否则提示文案里的 "verdict = verified" 会被误判成赋值。
     """
     import re
-    src = APP.read_text(encoding="utf-8")
+    src = _frontend_js_source()
     pattern = re.compile(
         r"^\s*(?:[A-Za-z_$][\w$]*\.)?(?:state|verdict|queue_status)\s*=\s*[^=]",
         re.M)

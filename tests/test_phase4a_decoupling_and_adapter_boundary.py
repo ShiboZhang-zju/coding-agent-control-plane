@@ -295,10 +295,12 @@ def test_architecture_invariants_vendor_purity_single_connect_dag_and_sizes(tmp_
     finally:
         store.close()
 
-    # 5. God-class size reduction thresholds verified
+    # 5. God-class & frontend monolith size reduction thresholds verified
     store_lines = len((REPO_ROOT / "controlplane" / "store.py").read_text(encoding="utf-8").splitlines())
     verify_lines = len((REPO_ROOT / "controlplane" / "verify.py").read_text(encoding="utf-8").splitlines())
     chat_lines = len((REPO_ROOT / "ld" / "chat.py").read_text(encoding="utf-8").splitlines())
+    app_js_lines = len((REPO_ROOT / "dashboard" / "static" / "app.js").read_text(encoding="utf-8").splitlines())
     assert store_lines < 700, f"controlplane/store.py still too large: {store_lines} lines"
     assert verify_lines < 700, f"controlplane/verify.py still too large: {verify_lines} lines"
     assert chat_lines < 800, f"ld/chat.py still too large: {chat_lines} lines"
+    assert app_js_lines < 450, f"dashboard/static/app.js still too large: {app_js_lines} lines"

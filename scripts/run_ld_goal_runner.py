@@ -99,7 +99,7 @@ def main() -> int:
     args = ap.parse_args()
 
     store = TaskStore(args.ledger)
-    goal_store = LDGoalStore(store.path, lease_s=args.lease_s)
+    goal_store = LDGoalStore(db=store.db, lease_s=args.lease_s)
     goal_runner = None
     try:
         read_plane = ControlPlane(AdapterRef("ledger-only"), store)
@@ -147,26 +147,54 @@ def main() -> int:
         signal.signal(signal.SIGINT, request_stop)
         if hasattr(signal, "SIGTERM"):
             signal.signal(signal.SIGTERM, request_stop)
+        component_id = f"goal-runner:{os.getpid()}"
+        hb_interval_s = max(5.0, float(args.interval))
+        last_hb_mono: float | None = None
+
+        def _beat(status: str = "running", *, force: bool = False) -> None:
+            nonlocal last_hb_mono
+            now_mono = time.monotonic()
+            if not force and last_hb_mono is not None and (now_mono - last_hb_mono) < hb_interval_s:
+                return
+            try:
+                store.upsert_runtime_heartbeat(
+                    component_id,
+                    pid=os.getpid(),
+                    mode="goal_runner",
+                    last_tick_at=time.time(),
+                    model_configured=model is not None,
+                    extra={"status": status, "goal_runner_enabled": True,
+                           "heartbeat_interval_s": hb_interval_s},
+                )
+                last_hb_mono = now_mono
+            except Exception:  # noqa: BLE001 - observability must not break loop
+                pass
+
         print(json.dumps({"event": "goal_runner_starting",
                           "ledger": str(store.path),
                           "interval_s": args.interval,
                           "model_configured": model is not None,
                           "model_domains": list(domains)}, ensure_ascii=False))
-        while not stop["flag"]:
-            try:
-                result = goal_runner.advance_due()
-            except Exception as exc:  # noqa: BLE001 - a sweep failure is not fatal
-                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            advanced = len(result.get("advanced") or [])
-            failed = len(result.get("failures") or [])
-            if advanced or failed:
-                print(json.dumps({"event": "goal_sweep", "advanced": advanced,
-                                  "failures": failed,
-                                  "items": result.get("items")},
-                                 ensure_ascii=False, default=str))
-            deadline = time.monotonic() + args.interval
-            while not stop["flag"] and time.monotonic() < deadline:
-                time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        _beat("running", force=True)
+        try:
+            while not stop["flag"]:
+                try:
+                    result = goal_runner.advance_due()
+                except Exception as exc:  # noqa: BLE001 - a sweep failure is not fatal
+                    result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                _beat("running", force=False)
+                advanced = len(result.get("advanced") or [])
+                failed = len(result.get("failures") or [])
+                if advanced or failed:
+                    print(json.dumps({"event": "goal_sweep", "advanced": advanced,
+                                      "failures": failed,
+                                      "items": result.get("items")},
+                                     ensure_ascii=False, default=str))
+                deadline = time.monotonic() + args.interval
+                while not stop["flag"] and time.monotonic() < deadline:
+                    time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        finally:
+            _beat("stopped", force=True)
         print(json.dumps({"event": "goal_runner_stopped"}, ensure_ascii=False))
         return 0
     finally:

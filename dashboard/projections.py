@@ -52,6 +52,141 @@ _VERIFICATIONS = ("verified", "candidate", "unverified")
 #: up the JSON document.
 LINKED_TASK_LIMIT = 50
 
+#: Heartbeat staleness threshold (seconds).  A process heartbeat older than this
+#: is reported as ``"stale"``; absence of rows or table degrades to ``"unknown"``.
+DEFAULT_HEARTBEAT_STALE_S = 30.0
+
+#: Honest semantic boundary surfaced alongside every runtime liveness projection.
+HEARTBEAT_TRUTH_NOTE = (
+    "心跳仅代表控制平面/调度进程存活，绝不代表任务执行成功或验收通过。"
+)
+
+
+def runtime_liveness_from_rows(
+    rows: list[dict[str, Any]],
+    *,
+    has_table: bool = True,
+    now: float | None = None,
+    stale_after_s: float = DEFAULT_HEARTBEAT_STALE_S,
+) -> dict[str, Any]:
+    """Whitelisted process-liveness projection from ``runtime_heartbeats`` rows.
+
+    Gracefully returns ``status="unknown"`` when no rows exist or when reading a
+    legacy ledger that predates the ``runtime_heartbeats`` table.  Never touches
+    WorkItem verdicts or Goal status truth.
+    """
+    now_ts = float(now) if now is not None else _now()
+    threshold = max(0.1, float(stale_after_s))
+    if not rows:
+        return {
+            "status": "unknown",
+            "goal_runner_status": "unknown",
+            "decision_model_runtime_status": "unknown",
+            "has_heartbeats_table": bool(has_table),
+            "component_count": 0,
+            "latest_tick_at": None,
+            "age_s": None,
+            "stale_after_s": threshold,
+            "model_configured": None,
+            "components": [],
+            "truth_note": HEARTBEAT_TRUTH_NOTE,
+        }
+
+    components: list[dict[str, Any]] = []
+    runner_components: list[dict[str, Any]] = []
+    latest_tick: float | None = None
+    for row in rows:
+        tick = row.get("last_tick_at")
+        if isinstance(tick, bool) or not isinstance(tick, (int, float)):
+            continue
+        tick_f = float(tick)
+        if latest_tick is None or tick_f > latest_tick:
+            latest_tick = tick_f
+        age = max(0.0, now_ts - tick_f)
+        extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+        reported_status = str(extra.get("status") or "").strip().lower()
+        comp_status = (
+            "alive"
+            if age <= threshold and reported_status != "stopped"
+            else "stale"
+        )
+        mode = str(row.get("mode") or "runtime")
+        goal_enabled = bool(
+            mode in ("runtime+goals", "goal_runner")
+            or extra.get("goal_runner_enabled")
+        )
+        comp = {
+            "component_id": str(row.get("component_id") or ""),
+            "pid": row.get("pid") if isinstance(row.get("pid"), int) else None,
+            "mode": mode,
+            "status": comp_status,
+            "last_tick_at": tick_f,
+            "age_s": round(age, 1),
+            "model_configured": bool(row.get("model_configured")),
+            "goal_runner_enabled": goal_enabled,
+        }
+        components.append(comp)
+        if goal_enabled:
+            runner_components.append(comp)
+
+    if not components:
+        return runtime_liveness_from_rows(
+            [], has_table=has_table, now=now_ts, stale_after_s=threshold
+        )
+
+    any_alive = any(c["status"] == "alive" for c in components)
+    overall_status = "alive" if any_alive else "stale"
+    latest_age = round(max(0.0, now_ts - latest_tick), 1) if latest_tick is not None else None
+
+    if not runner_components:
+        runner_status = "unknown"
+        decision_model_status = "unknown"
+        model_configured: bool | None = None
+    else:
+        alive_runners = [c for c in runner_components if c["status"] == "alive"]
+        if alive_runners:
+            runner_status = "alive"
+            model_configured = any(c["model_configured"] for c in alive_runners)
+            decision_model_status = (
+                "configured" if model_configured else "not_configured"
+            )
+        else:
+            runner_status = "stale"
+            model_configured = any(c["model_configured"] for c in runner_components)
+            decision_model_status = "unknown"
+
+    return {
+        "status": overall_status,
+        "goal_runner_status": runner_status,
+        "decision_model_runtime_status": decision_model_status,
+        "has_heartbeats_table": bool(has_table),
+        "component_count": len(components),
+        "latest_tick_at": latest_tick,
+        "age_s": latest_age,
+        "stale_after_s": threshold,
+        "model_configured": model_configured,
+        "components": components[:20],
+        "truth_note": HEARTBEAT_TRUTH_NOTE,
+    }
+
+
+def runtime_liveness(
+    session: LedgerSession,
+    *,
+    now: float | None = None,
+    stale_after_s: float = DEFAULT_HEARTBEAT_STALE_S,
+) -> dict[str, Any]:
+    """Read-only process heartbeat projection (degrades cleanly on legacy DBs)."""
+    has_table = "runtime_heartbeats" in session.store.schema_tables()
+    if not has_table:
+        return runtime_liveness_from_rows(
+            [], has_table=False, now=now, stale_after_s=stale_after_s
+        )
+    rows = session.store.list_runtime_heartbeats()
+    return runtime_liveness_from_rows(
+        rows, has_table=True, now=now, stale_after_s=stale_after_s
+    )
+
 
 def _goal_summary(text: str | None) -> dict:
     clean = (text or "").strip()
@@ -553,6 +688,7 @@ def overview(session: LedgerSession) -> dict:
         "generated_at": _now(),
         "ledger": {"has_goals_table": session.has_goals_table(),
                    "projects": len(rows)},
+        "runtime": runtime_liveness(session),
         "totals": {
             "projects": len(rows),
             "active_projects": sum(1 for row in rows if row["active"]),

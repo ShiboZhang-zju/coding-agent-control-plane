@@ -268,6 +268,19 @@ class TaskStore:
             )
         except sqlite3.Error:
             pass
+        try:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS runtime_heartbeats ("
+                "component_id TEXT PRIMARY KEY, "
+                "pid INTEGER, "
+                "mode TEXT, "
+                "last_tick_at REAL NOT NULL, "
+                "model_configured INTEGER NOT NULL DEFAULT 0, "
+                "extra_json TEXT, "
+                "updated_at REAL NOT NULL)"
+            )
+        except sqlite3.Error:
+            pass
         self.work_items.backfill_default_workspaces()
 
     def assert_writable(self, operation: str) -> None:
@@ -532,6 +545,13 @@ class TaskStore:
 
     def consume_approval(self, approval_id: int, attempt_id: str | None) -> bool:
         return self.audit.consume_approval(approval_id, attempt_id)
+
+    def upsert_runtime_heartbeat(self, *args, **kwargs) -> dict:
+        self.assert_writable("upsert_runtime_heartbeat")
+        return self.audit.upsert_runtime_heartbeat(*args, **kwargs)
+
+    def list_runtime_heartbeats(self) -> list[dict]:
+        return self.audit.list_runtime_heartbeats()
 
     # ------------------------------------------------------------------ #
     # thin facade delegations -> ProjectContextRepo

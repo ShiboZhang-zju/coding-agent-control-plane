@@ -1,6 +1,7 @@
 """Append-only events, evidence rows, and approval gating repository."""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Any
 
@@ -244,3 +245,70 @@ class AuditRepo:
                 (time.time(), attempt_id, approval_id),
             )
         return cur.rowcount == 1
+
+    # ------------------------------------------------------------------ #
+    # runtime process heartbeats (UI1-R01/02)
+    # ------------------------------------------------------------------ #
+    @_synchronized
+    def upsert_runtime_heartbeat(
+        self,
+        component_id: str,
+        *,
+        pid: int | None = None,
+        mode: str = "runtime",
+        last_tick_at: float | None = None,
+        model_configured: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a throttled process-liveness heartbeat row.
+
+        Heartbeats record process liveness metadata ONLY; they never touch
+        WorkItem state, attempts, or Verifier verdicts.
+        """
+        cid = (component_id or "").strip()
+        if not cid:
+            raise ValueError("component_id must be a non-empty string")
+        tick = float(last_tick_at) if last_tick_at is not None else time.time()
+        now = time.time()
+        extra_dict = dict(extra) if isinstance(extra, dict) else {}
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO runtime_heartbeats "
+                "(component_id, pid, mode, last_tick_at, model_configured, extra_json, updated_at) "
+                "VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(component_id) DO UPDATE SET "
+                "pid=excluded.pid, mode=excluded.mode, last_tick_at=excluded.last_tick_at, "
+                "model_configured=excluded.model_configured, extra_json=excluded.extra_json, "
+                "updated_at=excluded.updated_at",
+                (cid, pid, mode, tick, 1 if model_configured else 0, _dump(extra_dict), now),
+            )
+        return {
+            "component_id": cid,
+            "pid": pid,
+            "mode": mode,
+            "last_tick_at": tick,
+            "model_configured": bool(model_configured),
+            "extra": extra_dict,
+            "updated_at": now,
+        }
+
+    @_synchronized
+    def list_runtime_heartbeats(self) -> list[dict[str, Any]]:
+        """Read heartbeat rows; returns ``[]`` cleanly on legacy DBs lacking the table."""
+        try:
+            rows = self._conn.execute(
+                "SELECT component_id, pid, mode, last_tick_at, model_configured, "
+                "extra_json, updated_at FROM runtime_heartbeats "
+                "ORDER BY last_tick_at DESC, component_id ASC"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["model_configured"] = bool(item.get("model_configured"))
+            item["extra"] = _load(item.pop("extra_json", None), {})
+            out.append(item)
+        return out

@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterator
 
+from controlplane.db import Database
 from controlplane.plane import ControlPlane
 from controlplane.project_service import ProjectService
 from controlplane.store import TaskStore
@@ -28,6 +29,7 @@ from ld.model import OpenAIChatIntentModel
 from ld.tools import LDTools
 
 from .ledger import NameOnlyAdapter
+from .projections import runtime_liveness_from_rows
 
 
 CONVERSATION_ID_RE = re.compile(r"^conv-[0-9a-f]{12}$")
@@ -133,22 +135,31 @@ class ChatBridge:
     def prepare(self) -> None:
         """Create existing Goal/chat tables at explicit UI-1 startup only."""
         self._require_existing_ledger()
-        goals = LDGoalStore(self.path)
-        chats = LDChatStore(self.path)
-        chats.close()
-        goals.close()
+        db = Database(self.path, read_only=False, timeout_s=15.0,
+                      busy_timeout_ms=15000)
+        try:
+            goals = LDGoalStore(db=db)
+            chats = LDChatStore(db=db)
+            chats.close()
+            goals.close()
+        finally:
+            db.close()
 
     def list_conversations(self, *, project_id: str | None = None,
                            limit: int = 50) -> list[dict[str, Any]]:
+        self._require_existing_ledger()
         if project_id is not None:
             self._validate_project_id(project_id)
-            self._require_project(project_id)
         limit = max(1, min(int(limit), MAX_CONVERSATIONS))
-        chats = LDChatStore(self.path)
+        store = TaskStore(self.path)
+        chats = LDChatStore(db=store.db)
         try:
+            if project_id is not None and store.get_project(project_id) is None:
+                raise KeyError(f"no project {project_id}")
             rows = chats.list_conversations(limit=MAX_CONVERSATIONS)
         finally:
             chats.close()
+            store.close()
         if project_id is not None:
             rows = [row for row in rows if row.get("project_id") == project_id]
         return [self._conversation_view(row) for row in rows[:limit]]
@@ -244,10 +255,14 @@ class ChatBridge:
                 raise KeyError(f"no project {project_id}")
             published = chat.publish_goal(project_id=project_id,
                                           objective=objective)
+            rt = runtime_liveness_from_rows(
+                store.list_runtime_heartbeats(),
+                has_table="runtime_heartbeats" in store.schema_tables(),
+            )
         return {
             **published,
             "conversation_id": None,
-            "runner_liveness": "unknown",
+            "runner_liveness": rt["goal_runner_status"],
             "next_step_note": _next_step_note(published.get("next_step")),
         }
 
@@ -292,9 +307,13 @@ class ChatBridge:
                 raise KeyError(f"no project {project_id}")
             staged = chat.stage_resume_goal(project_id=project_id,
                                             goal_id=goal_id.strip())
+            rt = runtime_liveness_from_rows(
+                store.list_runtime_heartbeats(),
+                has_table="runtime_heartbeats" in store.schema_tables(),
+            )
         return {
             **self._turn_view(staged),
-            "runner_liveness": "unknown",
+            "runner_liveness": rt["goal_runner_status"],
             "next_step_note": (
                 "恢复尚未生效：需要在 LD Chat 的同一会话中回复 confirm（或单击"
                 "「确认」）才会调用既有的 GoalStore.resume()。预算不会被扩大。"),
@@ -323,8 +342,8 @@ class ChatBridge:
 
             tools = LDTools(
                 read_service, submission_service_factory=submission_service)
-            goals = LDGoalStore(store.path)
-            chats = LDChatStore(store.path)
+            goals = LDGoalStore(db=store.db)
+            chats = LDChatStore(db=store.db)
             chat = LDChat(
                 tools, goals, chats, self._model,
                 model_authorized_security_domains=self.authorized_domains)

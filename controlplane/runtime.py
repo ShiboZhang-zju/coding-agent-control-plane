@@ -17,6 +17,7 @@ disable orphan reconciliation.
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
@@ -45,6 +46,9 @@ class RuntimeConfig:
     #: ``state='starting'`` with no Worker job past this duration is atomically
     #: converged to ``failed/rejected/needs_human``.
     starting_timeout_s: float = 900.0
+    #: Minimum interval between durable ``runtime_heartbeats`` writes (UI1-R01/02).
+    #: Throttled so fast dispatch ticks do not amplify SQLite WAL write locks.
+    heartbeat_interval_s: float = 5.0
 
     def validate(self) -> None:
         values = {
@@ -57,6 +61,7 @@ class RuntimeConfig:
             "max_concurrent_tasks": self.max_concurrent_tasks,
             "max_dispatch_per_cycle": self.max_dispatch_per_cycle,
             "starting_timeout_s": self.starting_timeout_s,
+            "heartbeat_interval_s": self.heartbeat_interval_s,
         }
         bad = [name for name, value in values.items() if value <= 0]
         if bad:
@@ -97,6 +102,7 @@ class ControlPlaneRuntime:
 
     def __init__(self, plane, config: RuntimeConfig | None = None, *,
                  owner: str | None = None,
+                 component_id: str | None = None,
                  goal_runner=None,
                  monotonic: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], float] = time.time):
@@ -104,6 +110,7 @@ class ControlPlaneRuntime:
         self.config = config or RuntimeConfig()
         self.config.validate()
         self.owner = owner or "runtime-" + uuid.uuid4().hex[:10]
+        self.component_id = (component_id or f"runtime:{self.owner}").strip()
         # Optional deterministic goal scheduler (M4-C).  Attaching it here —
         # rather than starting a second autonomous loop — means the existing
         # lifecycle, backoff and status surface own it, and both paths share
@@ -128,6 +135,8 @@ class ControlPlaneRuntime:
         self._next_scan = 0.0
         self._next_dispatch = 0.0
         self._next_goal = 0.0
+        self._last_heartbeat_mono: float | None = None
+        self._heartbeat_writes = 0
         self._goal_lock = threading.Lock()
         self._goal_thread: threading.Thread | None = None
         self._state: dict[str, Any] = {
@@ -168,7 +177,54 @@ class ControlPlaneRuntime:
                                else now + self.config.goal_interval_s)
             self._state["prepared"] = True
             self._state["recovery"] = recovery
+        self._maybe_write_heartbeat(force=True, status="running")
         return dict(recovery)
+
+    def _heartbeat_mode(self) -> str:
+        return "runtime+goals" if self.goal_runner is not None else "runtime"
+
+    def _heartbeat_model_configured(self) -> bool:
+        coordinator = getattr(self.goal_runner, "coordinator", None)
+        return getattr(coordinator, "model", None) is not None
+
+    def _maybe_write_heartbeat(self, *, force: bool = False,
+                               status: str = "running") -> bool:
+        """Write a throttled process heartbeat to ``runtime_heartbeats``.
+
+        Never touches WorkItem state or Verifier verdicts, and never fails a
+        reconciliation cycle if the ledger is momentarily busy.
+        """
+        upsert = getattr(getattr(self.plane, "store", None),
+                         "upsert_runtime_heartbeat", None)
+        if not callable(upsert):
+            return False
+        now_mono = self._monotonic()
+        with self._state_lock:
+            if (not force and self._last_heartbeat_mono is not None
+                    and (now_mono - self._last_heartbeat_mono)
+                    < self.config.heartbeat_interval_s):
+                return False
+        try:
+            upsert(
+                self.component_id,
+                pid=os.getpid(),
+                mode=self._heartbeat_mode(),
+                last_tick_at=self._wall_clock(),
+                model_configured=self._heartbeat_model_configured(),
+                extra={
+                    "status": status,
+                    "owner": self.owner,
+                    "adapter": getattr(getattr(self.plane, "adapter", None), "name", None),
+                    "goal_runner_enabled": self.goal_runner is not None,
+                    "heartbeat_interval_s": self.config.heartbeat_interval_s,
+                },
+            )
+        except Exception:  # noqa: BLE001 - heartbeat is observability, not fatal
+            return False
+        with self._state_lock:
+            self._last_heartbeat_mono = now_mono
+            self._heartbeat_writes += 1
+        return True
 
     def start(self, *, name: str = "control-plane-runtime") -> bool:
         """Start in a daemon thread. Return False when already running."""
@@ -216,6 +272,7 @@ class ControlPlaneRuntime:
             raise
         finally:
             self._join_goal_thread()
+            self._maybe_write_heartbeat(force=True, status="stopped")
             with self._state_lock:
                 self._state["running"] = False
                 self._state["stopped_at"] = self._wall_clock()
@@ -310,6 +367,7 @@ class ControlPlaneRuntime:
                     self.config.goal_interval_s)
             with self._state_lock:
                 self._state["cycles"] += 1
+            self._maybe_write_heartbeat(force=False, status="running")
             return result
 
     def _observe_known_jobs(self) -> dict[str, Any]:

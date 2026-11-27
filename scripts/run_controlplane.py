@@ -91,6 +91,8 @@ def main() -> int:
     ap.add_argument("--starting-timeout", type=float, default=900.0,
                     help="seconds before a job-less starting WorkItem converges "
                          "to failed/needs_human (UI1-R08)")
+    ap.add_argument("--heartbeat-interval", type=float, default=5.0,
+                    help="minimum seconds between durable runtime_heartbeats writes")
     ap.add_argument("--scan-on-start", action="store_true")
     ap.add_argument("--once", action="store_true",
                     help="run one forced known-job refresh and orphan scan, then exit")
@@ -145,6 +147,7 @@ def main() -> int:
                 max_backoff_s=args.max_backoff,
                 orphan_scan_on_start=args.scan_on_start,
                 starting_timeout_s=args.starting_timeout,
+                heartbeat_interval_s=args.heartbeat_interval,
             ),
             goal_runner=goal_runner,
         )

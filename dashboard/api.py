@@ -57,7 +57,7 @@ from .ledger import (
 from controlplane.store import LedgerDegraded
 
 from .project_admin import ProjectRegistrationError, register_project
-from .projections import goal_handling, overview, project_detail
+from .projections import goal_handling, overview, project_detail, runtime_liveness
 
 #: Loopback names/addresses the server may bind.  ``0.0.0.0`` is not here on
 #: purpose: neither the read-only views nor operator chat belong on a LAN.
@@ -68,13 +68,15 @@ _ALLOWED_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
 STATIC_ROOT = Path(__file__).resolve().parent / "static"
 
-#: Explicit content types.  ``mimetypes`` is used as a fallback but only after
-#: the suffix has passed this map, so an unexpected file type is a 404, not a
-#: sniffed ``application/octet-stream`` download.
+#: Explicit content types.  Never rely on host OS ``mimetypes`` registry (on
+#: Windows ``.js`` is frequently mis-mapped to ``text/plain`` which breaks
+#: native ES Modules ``<script type="module">``).  Unknown suffixes 404 instead
+#: of falling back to ``application/octet-stream``.
 _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
     ".json": "application/json; charset=utf-8",
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
@@ -469,11 +471,21 @@ class DashboardApp:
             }
         try:
             with self.ledger.session() as session:
+                rt = runtime_liveness(session)
+                body["runtime"] = rt
                 body["ledger"].update({
                     "reachable": True,
                     "has_goals_table": session.has_goals_table(),
+                    "has_heartbeats_table": rt["has_heartbeats_table"],
                     "projects": len(session.store.all_projects()),
                 })
+                if "chat" in body and rt["goal_runner_status"] != "unknown":
+                    body["chat"]["goal_runner_liveness"] = rt["goal_runner_status"]
+                    body["chat"]["goal_runner_age_s"] = rt["age_s"]
+                    body["chat"]["decision_model_runtime_status"] = (
+                        rt["decision_model_runtime_status"]
+                    )
+                    body["chat"]["goal_runner_note"] = rt["truth_note"]
         except DashboardError as exc:
             api_error = _classify(exc)
             body["status"] = "degraded"

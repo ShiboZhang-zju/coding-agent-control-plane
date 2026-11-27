@@ -431,9 +431,12 @@ def test_xss_is_inert_text_and_secrets_not_exposed(harness: Harness):
         "/api/chat/conversations/" + turn["conversation_id"])
     assert history["messages"][0]["content"] == payload
 
-    app_js = (ROOT / "dashboard" / "static" / "app.js").read_text("utf-8")
-    code_uses = [line.strip() for line in app_js.splitlines()
-                 if "innerHTML" in line and not line.lstrip().startswith(("/*", "*", "//"))]
+    code_uses = [
+        line.strip()
+        for js_file in sorted((ROOT / "dashboard" / "static").glob("*.js"))
+        for line in js_file.read_text("utf-8").splitlines()
+        if "innerHTML" in line and not line.lstrip().startswith(("/*", "*", "//"))
+    ]
     assert code_uses == ['node.innerHTML = "";']
     blob = json.dumps(history, ensure_ascii=False)
     assert TOKEN not in blob

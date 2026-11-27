@@ -30,8 +30,11 @@ Human Owner → LD → Project(Context/WorkItems/Sessions) → Control Plane →
 | **M4-E** | 关联召回（Chain of Recall + Inline & Spill + Fast/Slow Path） | M4-D | **确定性完成**（T54 31 项 + T55 19 项 Pass；未运行真实模型/Worker） |
 | **M4-F** | Markdown Project Memory MVP（导出/预览/显式 CAS 单条应用） | M4-E | **确定性完成**（T56–T61；未运行真实模型/Worker） |
 | **UI-0** | 只读项目管理驾驶舱（本地 Web Dashboard） | M1–M4 + G1 | **已完成**（32 项确定性测试 + 真实 HTTP/浏览器验证） |
-| **UI-1** | Web LD Interaction（本地、显式启用） | UI-0 + M4-D | **已实现**（Web/API/安全确定性验证；真实 LD E2E 取决于模型环境） |
-| M5 | Distributed Workspace | M1–M4 | 未实现 |
+| **UI-1 / 1b** | Web LD Interaction + 控制台发布目标 | UI-0 + M4-D | **已完成**（T65/T66 34/34 真实闭环通过） |
+| **UI-2 / UI-3** | `needs_human` 处理入口 + 发布两步确认 + 中文化与可读性修复 | UI-1 | **已完成**（`test_ui2_*` / `test_ui3_*` + Playwright 验证） |
+| **UI-4 / UI-5** | 全局会话项目路由、跨项目组合视图与本机项目登记 | UI-2/3 | **已完成**（`test_ui4_*` / `test_ui5_*` + Playwright 验证） |
+| **中观架构加固（Phase 1–4B）** | 记忆候选治理、统一 SQLite UoW、`starting` 超时回收、防篡改行为 Verifier、细粒度写门控、上帝类/前端 ES Modules 拆分、厂商边界纯化、节流心跳 | UI-5 + P0 权限 | **确定性验证完成**（Phase 1–4B 专项 + 18 个离线回归 + 全量 pytest；T62 真机对照复测待跑） |
+| M5 | Distributed Workspace | M1–M4 | 未实现（明确暂缓） |
 
 **UI-0 不是 M5，也不是新阶段。** 它是当前单机 MVP 的**可视化扩展**：
 读的是同一份 SQLite Ledger，用的是同一套 `ProjectService` / `LDGoalStore` 查询，
@@ -1027,12 +1030,32 @@ LD_MODEL_*                           真实 LLM 决策端点（凭据只进子�
 
 ### 仍未覆盖
 
-- 浏览器真实点击路径（T66 走的是浏览器使用的同一套 HTTP API，不是 DOM 事件）。
-- Runner 心跳/在线探测（UI1-R01，设计限制）。
-- 真实 CodeBuddy session 偶发卡在 `starting…`（UI1-R08，worker 侧缺陷）。
-  T66 的 1500s 停滞检测**只在测试脚本内**，不是生产 Runtime 的超时/取消逻辑，
-  因此这是检测手段而非修复。
-- 强语义任务验收：断言充分性没有保证（UI1-R09）。
+- 浏览器真实点击路径（T66 走的是浏览器使用的同一套 HTTP API，不是 DOM 事件；UI-2/3/4/5 已由 Playwright 浏览器套件覆盖）。
+- 强语义任务验收与真机记忆收益复测：行为级 Verifier 与候选治理已在离线确定性套件验证，但真机对照（T62-F05）仍待实跑。
+
+---
+
+## UI-2 至 UI-5 与中观架构加固（Phase 1–4B，2026-11）
+
+**定位**：在不破坏单向 DAG（`adapters ← controlplane ← ld ← dashboard`）、零重型外部依赖（后端纯 Python stdlib + SQLite，前端原生 HTML/CSS/ES Modules）和默认 fail-closed 原则的前提下，补齐 UI-2..UI-5 并系统性收口控制平面中观架构瓶颈。
+
+### 交付与验证状态
+
+| 阶段 | 核心交付 | 实现位置 | 验证状态 |
+|---|---|---|---|
+| **UI-2 / UI-3** | `needs_human` 只读处理弹窗与二次确认恢复、发布目标两步确认、全局按字段语境中文化与暗色/浅色可读性修复 | `dashboard/projections.py`、`dashboard/static/i18n.js`、`dashboard/static/handling_modal.js` | 已验证（`test_ui2_*`、`test_ui3_*`） |
+| **UI-4 / UI-5** | 全局会话（免预选项目）、跨项目组合汇报（`ld/portfolio.py`）、认证后的本机 Git 仓库项目登记（`dashboard/project_admin.py`） | `ld/chat.py`、`ld/portfolio.py`、`dashboard/project_admin.py` | 已验证（`test_ui4_*`、`test_ui5_*`） |
+| **Phase 1（P0-1）** | `ProjectContext` 候选生命周期（`active`/`superseded`/`stale`/`archived`）、内容指纹去重、跨分支安全防误杀 `reconcile_candidate_staleness()`、Tier-2 作用域相关性门控、`ProjectMemoryMarkdown` 双向兼容 | `controlplane/project_context.py`、`controlplane/context_builder.py`、`controlplane/project_memory_md.py` | 确定性完成（`test_phase1_candidate_governance.py` + `scripts/t77_memory_governance_ablation.py` 3 臂消融）；**真机 T62-F05 复测待跑** |
+| **Phase 2（P0-2）** | 统一 SQLite `Database` / `UnitOfWork`（`isolation_level=None`、`BEGIN IMMEDIATE`、可重入 `SAVEPOINT`、线程安全、只读零 DDL）、4 套 Store 共享连接、依赖反转终态钩子、生产 Runtime `starting` 卡死超时原子回收（`UI1-R08`） | `controlplane/db.py`、`controlplane/plane.py`、`controlplane/runtime.py`、`ld/goal_store.py`、`ld/goal_runner.py`、`ld/chat_store.py` | 确定性完成（`test_phase2_uow_and_runtime.py`，含故障注入原子回滚与跨进程回归） |
+| **Phase 3（P1-1）** | 单一 `verify.py` 内扩展防篡改行为级断言 `command_exit_zero`（静态可执行白名单、`shell=False`、预派发 `immutable_paths` 哈希锁定防测试篡改、反空手过关 `owned` 语义联动、跨平台进程树超强杀）与细粒度 `M4A-01` 作用域写门控（`scope_overlap` + `scope_unresolved` 显式放行与保守降级） | `controlplane/verify.py`、`controlplane/command_sandbox.py`、`adapters/base.py`、`ld/coordinator.py`、`ld/decision.py` | 确定性完成（`test_phase3_behavioral_verifier_and_gate.py`，含 canary 防篡改测试与行为级验收） |
+| **Phase 4A** | 按聚合拆分 `TaskStore`（`controlplane/repos/*`，薄门面 577 行）、拆分 `LDChat`（`ld/chat_routing.py` / `chat_confirmation.py` / `portfolio.py` / `chat_render.py`，薄门面 798 行）、抽离 `controlplane/command_sandbox.py`（`verify.py` 605 行）、全仓清除内核 `.codebuddy/` 厂商硬编码、引入第二个纯 stdlib Adapter（`adapters/mock_cli/`）及自动化架构守门测试 | `controlplane/repos/`、`ld/chat_*.py`、`adapters/mock_cli/`、`tests/test_phase4a_decoupling_and_adapter_boundary.py` | 确定性完成（架构守门：零 `.codebuddy` 泄漏、唯一 `sqlite3.connect`、严格单向 DAG、MockCLIAdapter 全生命周期通过） |
+| **Phase 4B** | 前端零构建原生 ES Modules 拆分（`dashboard/static/{state,api,dom,runtime_status,projects,handling_modal,chat,app}.js`，`app.js` 瘦身至 ~325 行）+ Windows `.js`/`.mjs` MIME 强制护栏；节流 `runtime_heartbeats` 表与只读旧库平滑降级（`UI1-R01/02`）；Dashboard 写路径共享 `Database`；一键离线确定性回归入口 `scripts/run_offline_regression.py` | `dashboard/static/`、`dashboard/api.py`、`dashboard/chat.py`、`dashboard/projections.py`、`controlplane/runtime.py`、`scripts/run_offline_regression.py` | 确定性完成（`test_phase4b_frontend_heartbeat_and_consolidation.py` + 全部 Playwright UI 套件 + 全量 `pytest`） |
+
+### 诚实保留的未验证 / 暂缓边界
+
+- **`T62-F05` 真机记忆收益对照**：Phase 1 的候选治理与 Tier-2 作用域门控仅在离线 3 臂消融（`T77`）中验证；真实模型 + 真实 CodeBuddy Worker 的受控对照复测尚未运行，不得宣称真机收益已证实。
+- **`P0-REV-03` OS 级执行隔离**：`command_sandbox.py` 提供的是进程内白名单、参数校验与进程树超时清理，不是容器/操作系统级文件系统或网络沙箱。
+- **`M5` 分布式多节点工作区**：继续明确暂缓（`node_id != 'local'` 维持阻塞）。
 
 ---
 

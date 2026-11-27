@@ -121,7 +121,7 @@ class ReadOnlyLedger:
             store.require_schema(REQUIRED_TABLES)
             plane = ControlPlane(NameOnlyAdapter(), store)
             service = ProjectService(plane)
-            goals = self._open_goals()
+            goals = self._open_goals(store)
             yield LedgerSession(store=store, service=service, goals=goals,
                                 path=self.path)
         except DashboardError:
@@ -136,23 +136,15 @@ class ReadOnlyLedger:
                     except Exception:  # noqa: BLE001 - closing must not mask errors
                         pass
 
-    def _open_goals(self) -> LDGoalStore | None:
-        """Goal store, or ``None`` when this ledger predates the M4-B tables.
+    def _open_goals(self, store: TaskStore) -> LDGoalStore | None:
+        """Goal store sharing ``store.db``, or ``None`` for pre-M4-B ledgers.
 
         A missing ``ld_goals`` table is not an error: it means the ledger has no
         goals yet, and the UI must show "no goals" rather than "incompatible".
         """
-        goals = LDGoalStore(self.path, read_only=True)
-        try:
-            tables = {row["name"] for row in goals._conn.execute(  # noqa: SLF001
-                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        except sqlite3.Error:
-            goals.close()
-            raise
-        if "ld_goals" not in tables:
-            goals.close()
+        if "ld_goals" not in store.schema_tables():
             return None
-        return goals
+        return LDGoalStore(db=store.db, read_only=True)
 
 
 class LedgerSession:

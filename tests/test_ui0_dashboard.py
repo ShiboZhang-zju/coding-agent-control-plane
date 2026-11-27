@@ -772,24 +772,25 @@ def test_xss_payloads_are_returned_as_plain_text(app: DashboardApp, ledger: Path
     assert XSS_TITLE in titles
 
     # Static assets must not build markup from data.  Comments are allowed to
-    # *mention* innerHTML; code is not allowed to use it for content.
-    app_js = (ROOT / "dashboard" / "static" / "app.js").read_text(encoding="utf-8")
-    in_block_comment = False
+    # *mention* innerHTML; code is not allowed to use it for content.  Scan
+    # every JS module in dashboard/static/ (ES Modules split in Phase 4B).
     uses = []
-    for raw in app_js.splitlines():
-        line = raw.strip()
-        if in_block_comment:
-            if "*/" in line:
-                in_block_comment = False
-            continue
-        if line.startswith("/*"):
-            if "*/" not in line:
-                in_block_comment = True
-            continue
-        if line.startswith("//") or line.startswith("*"):
-            continue
-        if "innerHTML" in line:
-            uses.append(line)
+    for js_file in sorted((ROOT / "dashboard" / "static").glob("*.js")):
+        in_block_comment = False
+        for raw in js_file.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if in_block_comment:
+                if "*/" in line:
+                    in_block_comment = False
+                continue
+            if line.startswith("/*"):
+                if "*/" not in line:
+                    in_block_comment = True
+                continue
+            if line.startswith("//") or line.startswith("*"):
+                continue
+            if "innerHTML" in line:
+                uses.append(line)
     assert uses == ['node.innerHTML = "";'], f"unexpected innerHTML use: {uses}"
 
     index_html = (ROOT / "dashboard" / "static" / "index.html").read_text(encoding="utf-8")

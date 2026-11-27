@@ -67,15 +67,15 @@ transcript 返回 0 条更新）；未接入 Web UI 审批投递（adapter 仍
 
 | # | 已知限制 / 风险 | 影响 / 当前处理 | 状态 |
 |---|---|---|---|
-| UI1-R01 | Ledger 没有 Runtime/Runner 心跳；`ld_goal_runner` 行只是调度簿记，不能证明进程在线 | 页面把 Runner liveness 固定显示为 `unknown`。Goal 无决策记录时只能说“等待 Runner”；绝不显示 online。 | 设计限制 |
-| UI1-R02 | Dashboard 与 Runtime 是独立进程，二者看到的 `LD_MODEL_*` 环境可能不同 | 页面只报告 Dashboard 进程的 Chat Intent 配置；Runtime Decision Model 状态保持 `unknown`。自动推进以 Runner/Ledger 的真实结果为准。 | 设计限制 |
+| UI1-R01 | ~~Ledger 没有 Runtime/Runner 心跳~~ Phase 4B 新增节流型 `runtime_heartbeats` 表（默认 5s 写入节流），`dashboard/projections.py::runtime_liveness()` 如实投影 `alive / stale / unknown`（旧库无此表在 `read_only=True` 下平滑降级为 `unknown`） | Dashboard 顶栏与 Chat 面板展示“运行中（最近心跳 X 秒前）/ 心跳已超时 / 未知”，并明确提示心跳仅代表进程存活，绝不替代任务验收结论；SessionReference 仍保持 `liveness="unknown"` | **已解决（Phase 4B；`test_phase4b_frontend_heartbeat_and_consolidation.py`）** |
+| UI1-R02 | ~~Dashboard 无法区分 Runtime 进程是否配置决策模型~~ `runtime_heartbeats` 记录 `mode`（`runtime` / `runtime+goals` / `goal_runner`）与 `model_configured`，在心跳存活时由 `/api/health` 诚实反映 `decision_model_runtime_status`（无心跳或超时仍回落 `unknown`） | Chat Intent 与 Runtime Decision 的配置状态仍严格分离呈现；最终任务成败仍以 Ledger verdict 为准 | **已解决（Phase 4B；`test_phase4b_frontend_heartbeat_and_consolidation.py`）** |
 | UI1-R03 | UI-1 没有账号体系、TLS 或远程访问设计 | 只允许 loopback；显式 `--enable-chat`；Bearer Token + 精确 Origin/Host + 无 CORS。禁止端口转发暴露。 | 安全边界 |
 | UI1-R04 | 只支持 M4-D 已有的 `submit_goal` / `resume_goal` 写意图 | 审批、Task cancel、Context/Memory 编辑、预算调整仍走 CLI，避免 Web 层扩成第二条执行路径。 | 范围限制 |
 | UI1-R05 | ~~当前环境未配置 `LD_MODEL_BASE_URL/LD_MODEL_NAME` 时无法验收真实 `LD → CodeBuddy` 自动闭环~~ 已在本机配置的 DeepSeek 端点上真实跑通 | 真实闭环已由 T66 覆盖（34/34 Pass，零人工介入）。无端点时 T66 仍记录 `EnvironmentBlocked`，不是 Pass。 | 已验证（T66） |
 | UI1-R06 | **验收规则缺陷（T66 真实 E2E 发现，已修复）**：`controlplane/verify.py::verdict_for()` 原先只要求全部断言 `passed`，不要求有断言 `owned`。若 LD 只声明否定型断言（`path_absent` / `git_clean`），一个**什么都没做**的任务会全部"通过"并被判 `verified`，Goal 进而 `completed` | 影响面：只读型目标（"分析并汇报，不要改文件"）会被整条链路误报为已完成，Dashboard 同步显示完成。修复：`VERIFIED` 额外要求至少一条断言 `owned=True`（正向证据），否则降级 `inconclusive`——与"没有断言"同等对待。确定性回归：`tests/test_verifier_negative_assertions.py`（13 项，含 `passed=true/owned=false` 非空结果集、`git_branch` 单独、状态断言混入，以及一次经 `ControlPlane` 全链路的集成用例）。**注意 T66 的 S3 并未触达该规则**（其 `assertion_results` 为空，走的是原有"无断言"分支），真正证明新规则有效的是这些测试 + T66b 的变异验证（变异在临时 `git worktree` 副本内执行，生产工作树只读并记录前后 SHA-256）。 | 已修复（T66b 巩固） |
-| UI1-R09 | **验收范围依赖 LD 声明的断言**：`owned=True` 只证明"被声明的产物相对基线发生了可归因变化"，不证明自然语言目标整体完成。T66 的 S1 只声明了两条文件断言，因此"文件含 `def load_config`"曾被当成"`test_load.py` 通过" | 示例风险：函数体是 `raise NotImplementedError` 也能通过两条文件断言。处理：T66 脚本现独立执行预置 `test_load.py` 并记录退出码（`S1.seeded_tests_actually_pass`）；T66b 对真实运行留下的 worktree 补跑了该测试（3/3 `2 passed`）。**这仍是"补一条断言"而非架构保证**：谁的断言不充分，谁的验收就不充分。后续应在 LD 提交阶段评估断言充分性，而不是新增验收状态机。 | 部分缓解（暴露为已知缺口） |
+| UI1-R09 | **验收范围依赖 LD 声明的断言**：Phase 3 在单一 `controlplane/verify.py` 内新增防篡改行为级断言 `command_exit_zero`（静态白名单 + `shell=False` + 预派发 `immutable_paths` 哈希锁定 + 反空手过关 `owned` 语义联动），已解决纯静态字符串断言的假阳性/假阴性 | 注意：仍依赖 LD 在提交任务时声明行为级断言及 `immutable_paths`；对于未声明行为断言的任务，静态断言边界不变。 | **已加固（Phase 3；`test_phase3_behavioral_verifier_and_gate.py`）** |
 | UI1-R07 | 真实目标文本的**范围歧义**会让模型在首个任务 verified 后再次提交同类冗余任务（run2 实证：第二个任务因在项目根产生未声明本地改动被判 `rejected`，Goal 最终 `needs_human`） | 这不是控制平面缺陷：Verifier 正确拒绝了副作用。处理：T66 目标文本显式声明"只需一个任务、verified 后立即结束"（同 M4C-11 的教训）。真实模型仍可能自行改选任务粒度，故 T66 只对"链路成立"下断言，不对模型的 git 风格下断言。 | 已缓解（fixture 质量） |
-| UI1-R08 | 真实 CodeBuddy session 偶发卡在 `starting…`（run2 实证：一个任务挂起逾 20 分钟，worker 侧无 job 记录） | worker 侧已知缺陷，控制平面无法自愈。T66 观察循环新增**停滞检测**（无可观测变化超过 1500s 即停止并记录 `stalled=true`），使运行诚实失败而非挂到预算耗尽。 | 已缓解（检测，非修复） |
+| UI1-R08 | 真实 CodeBuddy session 偶发卡在 `starting…`（run2 实证：一个任务挂起逾 20 分钟，worker 侧无 job 记录） | worker 侧缺陷本身仍存在，但 Phase 2 已将 `starting` 卡死超时检测（`starting_timeout_s`，默认 900s）下沉至生产 `ControlPlaneRuntime`（`Plane.reap_stalled_starting` + `TaskStore.converge_stalled_starting` 单事务原子收敛至 `failed/rejected/needs_human`）。 | **已下沉生产 Runtime 回收（Phase 2；`test_phase2_uow_and_runtime.py`）** |
 
 ## M4-C 可靠性收口轮（2026-10-31，预算 / inspect 续推 / 并发 / 常驻服务）
 
@@ -100,7 +100,7 @@ transcript 返回 0 条更新）；未接入 Web UI 审批投递（adapter 仍
 | M4C-03 | `ld/goal_runner.py::advance_due()` | "观测无变化"去重会吞掉 Pending Step（崩溃遗留的未完成步），导致该步永不 reconcile。现 Pending Step 显式豁免去重（签名本身不含 pending，崩溃不等于没变化）。 | T42 B5：把已提交步改回 `pending` 后 sweep，断言不调用模型、恰好 1 个 WorkItem、adopt 既有任务。 | 已修复；T42 B5 Pass |
 | M4C-04 | `ld/coordinator.py::run_goal()` / `LDGoalRunner._advance_one()` | 单次调用预算与 Goal 累计预算语义混用：调度器每轮只给 1 次决策，若直接叠加在累计计数上会立刻"预算耗尽"。新增显式 `budget_is_per_call`（默认 False 保持 M4-B 契约），仅调度器分享用。 | T37 budget 用例（Owner 重复 `run-goal` 仍受绝对预算约束）必须继续 Pass；T42 B1 多次唤醒须能推进。 | 已修复；T37 + T42 同时 Pass |
 | M4C-05 | `ld/decision.py`、`ld/coordinator.py::run_once()` | 真实模型偶发输出**结构不完整**决策（如 assertion 缺 `target`），原逻辑等同策略违规，直接把 Goal 永久停在 `needs_human`（T44 首跑真实复现）。现拆分为：`DecisionPolicyError`（未知动作/未知字段/越权工具/`finish` 无 verified 证据 → 永久 fail-closed、不重试）与普通 `DecisionValidationError`（缺字段/类型错 → `next_state=model_output_invalid`、`model_call_failed=True`、按同一步重试）。 | T42 B6：首个样本缺字段须可重试并最终提交 1 个任务；同进程的 `rm -rf /` 仍必须 `invalid_model_decision`、`executed=false`、不被标记可重试。T32/T36 全部旧断言须保持。 | 已修复；T32/T36/T42 全 Pass |
-| M4C-R01 | 剩余风险：Goal 调度簿记（`ld_goal_runner`）与 Ledger 仍分属不同 SQLite 连接，`last_signature` 的写入不是与 WorkItem 终态同一事务 | 依赖"签名只由可查询的 Ledger 事实派生"来收敛：即使多写/漏写一次签名，下一轮 observe 会重新算出相同或不同签名，最坏多一次模型调用，不会丢任务也不会重复提交（幂等键绑定 goal+step）。 | T42 B2/B5 覆盖进程内与重启后两种路径 | 设计如此，已验证 |
+| M4C-R01 | ~~Goal 调度簿记（`ld_goal_runner`）与 Ledger 分属不同 SQLite 连接~~ Phase 2 通过 `controlplane/db.py` 统一 `Database` / `UnitOfWork` 并经依赖反转钩子在同一事务内清理调度签名；`run_controlplane.py`、`run_ld_goal_runner.py` 与 `dashboard/chat.py` 均共享同一读写 `Database` | 跨进程各自独立打开时仍保持既有幂等键与 Pending Step 收敛保障 | **已解决（Phase 2 + 4B；`test_phase2_uow_and_runtime.py`）** |
 | M4C-R02 | 剩余风险：自动推进仍受单个 Goal 预算与失败阈值约束，长目标可能多次触发 `needs_human` | 属有界自主的**预期行为**，不是缺陷；`--resume` 或新的 Human Owner 决策显式解锁。调度器永不自行放宽预算。 | — | 已知行为 |
 
 ## M4 可靠性收口（评审 ee539ee 的处理，2026-10-30）
@@ -113,7 +113,7 @@ transcript 返回 0 条更新）；未接入 Web UI 审批投递（adapter 仍
 | P1-1 | `capture_source_checkpoint()` 执行 `git add -A && git commit`；被拒请求也可能已产生 commit | 删除自动提交。Verifier 首次 verified 时固化 `acceptance_snapshot`；checkpoint 仅从与该快照一致的状态在对象库组装（临时 index + commit-tree），源 worktree/分支/main 不变；状态变化、敏感文件、未验收、无快照的脏状态、HEAD 漂移均阻塞；policy 先校验；保护 ref 仅在 WorkItem 成功持久化后创建 | T40 C1–C3：7 种不可证明状态全部阻塞且零副作用；被拒请求零 Git 对象；幂等冲突无第二 ref | 已修复 |
 | P1-2 | CLI 在配置端点后默认授予 `local,shareable` | 真实端点默认不授予任何域，需 `--model-domains` 或 `LD_MODEL_DOMAINS` 显式授权；`--decision-json` 本地静态决策不变 | T40 C4：默认不调用端点（`security_domain_unauthorized:local`），显式授权（参数/环境变量）才调用 | 已修复 |
 | P1-3 | `_goal_report()` 按"存在 ld_goal_ref"过滤，混入其他 Goal 任务；T38 证据中的 `goal_status` 取自中间轮次 | 报告按精确 `goal_ref` 过滤，新增 `goal_tasks`/`history_contiguous`/`pending_steps`；T38 改为从**最终**报告断言 `completed`、恰含 A/B、历史连续、resume 次数与 Owner "继续"次数一致 | T39 R1（报告排除同项目另一 Goal 的 verified 任务）；T38b 严格复跑 | 已修复；真实复跑结论见 T38-F04（阻塞） |
-| R-01 | 剩余风险：Ledger 与 Goal 表分属两个 SQLite 连接，WorkItem 创建与 pending 步提交不在同一事务 | 由"pending 先于副作用 + 系统步键 + 重启对账"保证收敛，而非单事务；T39 R2 覆盖了该窗口 | T39 R2 `after_execute` / `commit_mid` | 设计如此，已验证 |
+| R-01 | ~~Ledger 与 Goal 表分属两个 SQLite 连接~~ Phase 2 引入 `controlplane/db.py::Database/UnitOfWork`（`isolation_level=None`、`BEGIN IMMEDIATE`、可重入 `SAVEPOINT`），4 套 Store（`TaskStore` / `LDGoalStore` / `GoalRunnerStore` / `LDChatStore`）支持并已在生产入口共享同一 `Database` 实例 | 旧构造签名向后兼容；故障注入验证跨表异常原子回滚，无部分提交 | **已解决（Phase 2 + 4B；`test_phase2_uow_and_runtime.py`）** |
 | R-02 | 剩余风险：checkpoint 只校验验收后的状态一致性，不审查验收时的内容本身 | 验收时已在 worktree 中的文件即被视为"已验收状态"的一部分（敏感文件名除外）；内容审查仍依赖 Verifier 断言与人工评审 | — | 已知限制 |
 
 ## M4-A 评审处理与剩余问题
@@ -123,7 +123,7 @@ transcript 返回 0 条更新）；未接入 Web UI 审批投递（adapter 仍
 | M4A-R01 | `ld/coordinator.py::_resolve_decision_project()` / `_inspect()` | Human Owner 选定项目后，模型省略 `project_id` 的任务查询会固化到该项目；读取完整 provenance 前先查状态归属，避免跨项目 Effective Prompt 泄露。 | 在 Project A 作用域请求 Project B 的 provenance；确认返回转人工且 provenance 工具调用次数为 0。 | 已修复；T32 Pass |
 | M4A-R02 | `ld/decision.py::_validate_finish()` / `ld/coordinator.py::_finish()` | 项目历史 `verified >= 1` 不再能单独完成新目标；至少一个 verified WorkItem 必须带当前目标稳定引用。 | 用纯项目计数、旧目标 verified task、无 goal 引用历史 task 分别 finish；均须拒绝；同目标 verified task 才允许。 | 已修复；T32 Pass |
 | M4A-R03 | `ld/tools.py::submit_project_task()` | LD 提交签名绑定 task、实际目标 Workspace、Assertions、标签/前置条件及执行参数；同 key 异请求冲突，Context Version 不入签名。 | 首次提交后更新 Context 并原样重试应 deduplicate；改 Workspace 或 Assertions 应冲突。 | 已修复；T32 Pass |
-| M4A-01 | `ld/coordinator.py::run_once()` | 项目存在异常任务时，只读动作现已允许；但任何新提交仍会被项目内任一 attention flag 阻塞，即使它可能与新任务独立。这是安全但偏保守的写门控。 | 在项目中放一个 `needs_approval` 任务：inspect 应成功，独立 submit 仍应 `request_human`；再评估是否需要显式依赖关系后细化。 | 已知保守策略；T32 覆盖当前行为 |
+| M4A-01 | `ld/coordinator.py::run_once()` | 项目存在异常任务时，Phase 3 将写门控细化为基于 `scope` 交集的判定：仅当新任务声明了明确 `scope` 且与异常任务作用域**确认无交集**（且不存在项目级全局异常如 `worker_not_authenticated` / `session_binding_conflict`）时允许放行，否则默认保守拦截（`scope_overlap` / `scope_unresolved`）。 | `tests/test_phase3_behavioral_verifier_and_gate.py` 覆盖无交集放行、重叠拦截、未声明 scope 拦截与全局异常拦截。 | **已细化（Phase 3；`test_phase3_behavioral_verifier_and_gate.py`）** |
 | M4B-01 | `ProjectService.get_task_provenance()` / 未来模型工具回馈层 | provenance 包含完整 Effective Prompt。M4-B 多轮前必须分离本地操作者视图与按安全域过滤的模型视图。 | 接入任何多轮模型前，用 `local` 项目任务调用 provenance，断言模型可见响应不含 Prompt、路径或未授权内容。 | 已解决（T36）：`LDTools.get_task_provenance(allowed_security_domains=...)` 模型视图移除 Effective Prompt 与任务原文，context entry 标题仅暴露授权域；coordinator inspect 自动应用 |
 | M4A-V01 | `scripts/t32_ld_m4a.py` | T32 已覆盖七工具、五种动作、四类异常状态、作用域、模型输入安全域、CLI、顺序/并发幂等、finish、dry-run、命令拒绝和无模型路径；M1/M2 关键回归（T26–T31）已于 2026-10-30 在本地复跑全部 Pass（T27/T28/T30 证据已按规则恢复为历史版本，不覆盖）。真实模型或 Worker 集成结论仍缺失。 | 真实 Worker 环境可用后再单独做集成验收，不复用 T32/T33 的 stub 结论。 | 回归已跑；真实集成待验证 |
 
@@ -186,7 +186,7 @@ Knowledge 章节不再将 candidate/unverified 条目误称为 verified。
 | M4F-R02 | `ProjectMemoryMarkdown.preview/apply()` | verified Entry 的实质修改被拒绝；当前没有“修改后降级、重新验证、重新晋升”的完整工作流。 | 编辑 verified Entry body 后 preview，检查 `can_apply=false`；若确需修改，仍需未来独立审核设计。 | 未实现；T58 已证明 fail-closed |
 | M4F-R03 | `scripts/t59_memory_injection_acceptance.py` | T59 证明 ContextBuilder 的两个/多个独立 WorkItem Prompt 正确冻结与更新，但没有启动真实 CodeBuddy、真实模型或两个真实 Session。 | 在真实本地项目执行“LD 对话 → Worker → M2 candidate → Human Markdown edit/apply → 新 Session”，核对 provenance 和 verifier。 | BLOCKED：本轮按要求未运行真实模型/Worker |
 | M4F-R04 | 严格 Front Matter 子集 | 为避免危险反序列化和新增依赖，只接受导出器产生的根级标量/字符串列表子集，不是通用 YAML 编辑器。 | 使用 anchor、tag、block scalar、重复/未知字段；应明确拒绝。 | 设计边界；T58 Pass |
-| M4F-R05 | M2 自动候选治理 | 自动条目现已明确是 task-specific execution evidence，但尚无质量评分、自动去重、合并、失效或删除。历史 Ledger/Evidence 均保留。 | 在真实项目观察多任务 candidate 质量与膨胀，再决定最小治理，不先引入 Memory Agent。 | 待真实项目试用 |
+| M4F-R05 | M2 自动候选治理 | Phase 1 引入 `lifecycle_status`（`active`/`superseded`/`stale`/`archived`）、内容指纹去重（`content_fingerprint`）、跨分支防误杀 `reconcile_candidate_staleness()` 与 Tier-2 作用域相关性门控；`ProjectMemoryMarkdown.export()` 默认只导出 `active` 条目并保留 `T58–T61` 双向兼容。 | `tests/test_phase1_candidate_governance.py` + `scripts/t77_memory_governance_ablation.py`（3 臂离线消融）。真机对照收益仍待实测（见 `T62-F05`）。 | **机制已落地并离线验证（Phase 1）；真机对照待跑** |
 | M4F-R06 | `controlplane/project_memory_md.py::export()` | 导出器以 LF 落盘，`Path.write_text`（Windows 默认换行转换）或编辑器会把同一 Entry 改写为 CRLF；原实现按**原始字节**比较，于是把纯换行差异判为"本地编辑"，一次 apply 之后普通 `memory-export` 永久拒绝导出（T61 在 e681521 上实际回归失败）。现改用换行无关的内容比较（`_same_entry_content`）。 | `python scripts/t61_memory_apply_refresh.py`：apply 后普通导出必须成功（`ordinary_export_after_apply_succeeds`）。 | 已修复；T61 10/10 Pass |
 | M4F-R07 | `scripts/t58_markdown_memory.py` / `scripts/t60_memory_export_safety.py` | `file_snapshot()` 用 `str(path.relative_to(dir))` 作键，Windows 产出 `entries\\x.md` 而断言查 `entries/x.md`，两个套件在 Windows 上恒定 `KeyError` 失败——不是产品缺陷，但会掩盖真实回归。现改为 `as_posix()`。 | 在 Windows 上直接运行 T58/T60，均应 Pass。 | 已修复；T58 26/26、T60 16/16 Pass |
 
@@ -295,8 +295,21 @@ python -m pytest tests/test_t62_g1_evidence.py -q
 | T62-F05 | 记忆收益 | 受控对照跑了 3 组：pair1 双 verified（有记忆 297.7s，无记忆 320.0s）、pair2 有记忆 rejected/无记忆 verified、pair3 双 verified。累计 有记忆 2 verified 1 rejected、无记忆 3 verified 0 rejected。**分歧只有 pair2，且方向对记忆臂不利——不存在"有记忆通过、无记忆失败"的 pair。** 差异落在 Worker 单次采样波动量级内。 | `scripts/t62_stage2_contrast_record.py` → `evidence/project/T62-stage2-memory-contrast.json`（逐组 `evidence/project/t62/`）。 | **P1 结论：记忆未被证明有收益，也不能证明有害**；旧表述 "failed in opposite directions" 与数据不符，已在 G1 撤回 |
 | T62-F07 | 对照实验清理 | 清理时手动删除 `stage2c.db-wal`，导致已完成的对照 ledger 静默回退到 queued 状态：证据文件还在，但 ledger 已不能自证。worktree 提交与 transcript 仍在，故 pair1 可凭记录引用并明确标注来源（`historical_record_only`，永久最低等级）。 | `scripts/t62_sqlite_cleanup.py`：checkpoint 由 SQLite 自己执行并检查 busy 标志，有 verdict 的 ledger 一律拒绝删除，改开新文件。 | P1 操作事故（本人造成，已记录并重跑 2 组重建记录）；清理路径已加守卫与回归测试 |
 | T62-G04 | Supporting Record 完整性 | 本地 CodeBuddy 服务离线、pair2 的 SessionReference 已随 ledger 重置丢失、pair1 的 session 从未保留，因此 6 个 Arm 中当前 0 个可读 transcript；行为对比（读取文件数/工具调用数/耗时差）无法复算。 | `python scripts/t62_stage2_supporting_record.py`。 | **未解决（环境限制）**：如实输出 `INCOMPLETE` + 每个 Arm 的 `unavailable` 原因；不估算、不复用他臂数字。不影响三组 verdict 与记忆链路结论 |
-| T62-G05 | pair2 的 Verifier 断言 | 有记忆臂 54 项测试全过，仅 `file_contains: normalized_1000` 失败，判为 rejected。该断言检查字面量出现，可能过严（实现可用等价命名表达同一语义）。 | 对照 `.poc-state/t62/pairs/pair2/` 两份 patch 与断言结果。 | **未解决**：已作为第三层结论记录；重跑时应改用行为断言，不能把此 rejected 当功能失败 |
-| T62-F06 | `ld_goals` 写门控 | 项目内存在 `needs_human` 任务后，该项目的后续 Goal 提交被 M4-A 保守门控拦住（`M4A-01` 设计如此）。本轮因此改用干净项目承载对照臂。 | 在有 rejected 任务的项目再提交新 Goal。 | 设计边界；建议日常使用提供显式解除入口 |
+| T62-G05 | pair2 的 Verifier 断言 | 有记忆臂 54 项测试全过，仅 `file_contains: normalized_1000` 失败，判为 rejected。Phase 3 已在 `controlplane/verify.py` 引入防篡改行为级断言 `command_exit_zero`（带 `immutable_paths` 哈希锁定与反空手过关校验），后续对照实验可直接用测试退出码替代脆弱的字面量匹配。 | `tests/test_phase3_behavioral_verifier_and_gate.py`；历史 pair2 归档保持原样不改写。 | **能力已补齐（Phase 3）；T62 真机重跑待执行** |
+| T62-F06 | `ld_goals` 写门控 | Phase 3 已实现 `M4A-01` 作用域级写门控（不重叠子任务可放行，重叠/无 scope/全局异常仍 fail-closed），并已有 UI-2 显式 `needs_human` 处理入口。 | `tests/test_phase3_behavioral_verifier_and_gate.py` + `tests/test_ui2_goal_handling.py`。 | **已缓解（Phase 3 + UI-2）** |
+
+## 中观架构加固（Phase 1–4B，2026-11）收口摘要与诚实保留项
+
+| 类别 | 编号 / 项 | 当前状态 | 说明与证据 |
+|---|---|---|---|
+| **已解决（离线/确定性）** | `M4F-R05` 候选去重、老化与 Tier-2 作用域门控 | 已解决（机制） | `tests/test_phase1_candidate_governance.py`、`scripts/t77_memory_governance_ablation.py` |
+| **已解决（离线/确定性）** | `R-01` / `M4C-R01` 统一 SQLite `Database`/`UnitOfWork` 与 `UI1-R08` 生产 `starting` 超时回收 | 已解决 | `controlplane/db.py`、`controlplane/runtime.py`、`tests/test_phase2_uow_and_runtime.py` |
+| **已解决（离线/确定性）** | `UI1-R09` / `T62-G05` 防篡改行为级 Verifier 与 `M4A-01` / `T62-F06` 细粒度写门控 | 已解决（机制） | `controlplane/verify.py`、`controlplane/command_sandbox.py`、`tests/test_phase3_behavioral_verifier_and_gate.py` |
+| **已解决（离线/确定性）** | 上帝类拆分、`.codebuddy/` 厂商边界纯化、第二 Adapter 契约、前端原生 ES Modules 与 `UI1-R01/02` 节流心跳 | 已解决 | `tests/test_phase4a_decoupling_and_adapter_boundary.py`、`tests/test_phase4b_frontend_heartbeat_and_consolidation.py`、`scripts/run_offline_regression.py` |
+| **诚实保留（未解决）** | `T62-F05` 真机记忆收益受控对照 | **未验证（待真机复测）** | Phase 1 仅完成离线 3 臂消融（`T77`）；尚未在真实 LLM + 真实 CodeBuddy Worker 上重跑受控对照，不得宣称真机记忆收益已证实 |
+| **诚实保留（未解决）** | `P0-REV-03` OS 级容器/文件/网络隔离 | **未实现（明确非本阶段范围）** | `controlplane/command_sandbox.py` 仅提供静态白名单、`shell=False`、不可变路径哈希锁定与进程树超时终止，不提供 OS 级沙箱 |
+| **诚实保留（暂缓）** | `M5` 跨节点 / 远程执行 | **暂缓** | `workspaces.node_id != 'local'` 保持 fail-closed 阻塞 |
+| **诚实保留（历史漂移）** | `scripts/t50_conversational_ld.py`、`t51_intent_safety.py`、`t53_chat_outbound_safety.py` | **已知历史规则漂移** | 这些 M4-D 早期脚本断言“祈使句直接建 Goal”，与后续 UI-4 规则收紧（全局 `submit_goal` 一律暂存确认 `a060b5f`、确定性项目路由 `c54c2f4`）不一致；未改写历史脚本，现代回归由 `tests/test_ui1_web_chat.py` 与 `tests/test_ui4_*.py` 守住 |
 
 ## 处理原则
 

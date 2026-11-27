@@ -193,4 +193,13 @@ CREATE TABLE IF NOT EXISTS approvals (
     reserved_by TEXT,
     reserved_at REAL
 );
+CREATE TABLE IF NOT EXISTS runtime_heartbeats (
+    component_id TEXT PRIMARY KEY,
+    pid INTEGER,
+    mode TEXT,
+    last_tick_at REAL NOT NULL,
+    model_configured INTEGER NOT NULL DEFAULT 0,
+    extra_json TEXT,
+    updated_at REAL NOT NULL
+);
 """
