@@ -29,6 +29,9 @@ from controlplane.project_context import (
     ContextError,
     ContextVersionConflict,
     ProjectContextStore,
+    candidate_fingerprint,
+    extract_scope_paths,
+    normalize_scope_path,
 )
 from controlplane.store import TaskStore
 
@@ -260,7 +263,11 @@ class ProjectContextUpdateLoop:
         task_id = task["task_id"]
         attempt_id = str(attempt.get("id") or "no-attempt")
         source = f"task:{task_id}"
-        common_tags = ("m2-auto", f"task:{task_id}", f"attempt:{attempt_id}")
+        provenance_tags = self._provenance_tags(task)
+        common_tags = (
+            "m2-auto", f"task:{task_id}", f"attempt:{attempt_id}",
+            *provenance_tags,
+        )
         progress = ContextCandidate(
             project_id=task["project_id"], task_id=task_id,
             attempt_id=attempt_id, kind="progress",
@@ -277,6 +284,57 @@ class ProjectContextUpdateLoop:
             tags=common_tags + ("execution-evidence", "task-specific"),
             source=source)
         return [progress, knowledge]
+
+    @staticmethod
+    def _provenance_tags(task: dict) -> tuple[str, ...]:
+        """Extract deterministic scope, commit and target-hash provenance tags."""
+        tags: list[str] = []
+        file_kinds = {"file_exists", "file_contains", "path_absent"}
+        raw_items = list(task.get("assertion_results") or [])
+        if not raw_items:
+            raw_items = list(task.get("assertions") or [])
+        scopes: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("kind") not in file_kinds:
+                continue
+            norm = normalize_scope_path(str(item.get("target") or ""))
+            if norm and norm not in scopes:
+                scopes.append(norm)
+        for rel in sorted(scopes):
+            tags.append(f"scope:{rel}")
+
+        commit = str(
+            task.get("head_commit")
+            or (task.get("baseline") or {}).get("head")
+            or ""
+        ).strip()
+        if commit and len(commit) >= 7 and all(c in "0123456789abcdefABCDEF" for c in commit):
+            tags.append(f"source-commit:{commit}")
+
+        eval_cwd = str(task.get("worktree") or task.get("cwd") or "").strip()
+        if eval_cwd and scopes:
+            root = Path(eval_cwd)
+            if root.is_dir():
+                for rel in sorted(scopes):
+                    target = root / rel
+                    if target.is_file():
+                        sha = ProjectContextUpdateLoop._sha256_file(target)
+                        if sha:
+                            tags.append(f"target-sha256:{sha}:{rel}")
+        return tuple(tags)
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str | None:
+        try:
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
+        except OSError:
+            return None
 
     @staticmethod
     def _progress_body(verdict: str | None) -> str:
@@ -343,6 +401,47 @@ class ProjectContextUpdateLoop:
                 return self._preserve_conflict(candidate, existing, marker, actual)
 
         if not existing:
+            fingerprint = candidate_fingerprint(
+                candidate.kind, candidate.body, tags=candidate.tags)
+            # Semantic deduplication across distinct tasks: when an active
+            # automatic candidate with the same normalized fingerprint already
+            # exists, merge provenance via CAS instead of accumulating clones.
+            if candidate.expected_version is None and "m2-auto" in candidate.tags:
+                duplicate = self.store.context_entry_by_fingerprint(
+                    candidate.project_id, candidate.kind, fingerprint)
+                if (duplicate
+                        and duplicate.get("verification") == "candidate"
+                        and "m2-auto" in (duplicate.get("tags") or [])
+                        and "needs_merge" not in (duplicate.get("tags") or [])
+                        and duplicate.get("title") != candidate.title):
+                    merged_tags = self._merge_governance_tags(
+                        duplicate.get("tags") or [],
+                        [*candidate.tags, marker],
+                    )
+                    try:
+                        updated = self.context.update_context_entry(
+                            candidate.project_id, duplicate["id"],
+                            int(duplicate["version"]),
+                            {"tags": merged_tags,
+                             "source": candidate.source or f"task:{candidate.task_id}",
+                             "evidence_refs": self._unique([
+                                 *(duplicate.get("evidence_refs") or []),
+                                 *candidate.evidence_refs,
+                             ]),
+                             "content_fingerprint": fingerprint},
+                            changed_by=candidate.source or f"task:{candidate.task_id}",
+                            note="M2 deterministic candidate deduplication merge",
+                        )
+                        return "applied", updated, {
+                            "operation": "deduplicated",
+                            "merged_into_entry_id": updated["id"],
+                            "fingerprint": fingerprint,
+                        }
+                    except ContextVersionConflict as conflict:
+                        latest = self.store.get_context_entry(duplicate["id"])
+                        return self._preserve_conflict(
+                            candidate, latest, marker, conflict.actual)
+
             try:
                 created = self.context.add_context_entry(candidate.project_id, {
                     "kind": candidate.kind,
@@ -353,8 +452,13 @@ class ProjectContextUpdateLoop:
                     "security_domain": "local",
                     "source": candidate.source or f"task:{candidate.task_id}",
                     "evidence_refs": list(candidate.evidence_refs),
+                    "content_fingerprint": fingerprint,
                 })
-                return "applied", created, {"operation": "insert"}
+                superseded = self._supersede_same_scope(candidate, created)
+                detail: dict[str, Any] = {"operation": "insert"}
+                if superseded:
+                    detail["superseded_entry_ids"] = superseded
+                return "applied", created, detail
             except (ContextError, sqlite3.IntegrityError):
                 existing = self.store.context_entry_by_title(
                     candidate.project_id, candidate.kind, candidate.title)
@@ -495,6 +599,70 @@ class ProjectContextUpdateLoop:
             else:
                 flat.extend(str(value) for value in group)
         return cls._unique(flat)
+
+    def _supersede_same_scope(self, candidate: ContextCandidate,
+                              created: dict) -> list[str]:
+        """Supersede older active m2-auto candidates covering the same file scope.
+
+        Only applies to automatic ``candidate`` entries (never ``verified``,
+        never ``constraints``, never ``needs_merge``).
+        """
+        if "m2-auto" not in candidate.tags:
+            return []
+        new_scopes = set(extract_scope_paths(candidate.tags))
+        if not new_scopes:
+            return []
+        superseded: list[str] = []
+        active_entries = self.store.context_entries(
+            candidate.project_id, kind=candidate.kind, include_inactive=False)
+        for old in active_entries:
+            if old["id"] == created["id"]:
+                continue
+            if old.get("verification") != "candidate":
+                continue
+            old_tags = old.get("tags") or []
+            if "m2-auto" not in old_tags or "needs_merge" in old_tags:
+                continue
+            old_scopes = set(extract_scope_paths(old_tags))
+            if not old_scopes or not (old_scopes <= new_scopes):
+                continue
+            try:
+                self.context.supersede_entry(
+                    candidate.project_id, old["id"], int(old["version"]),
+                    superseded_by=created["id"],
+                    reason=(
+                        f"superseded by newer {candidate.kind} for scope "
+                        + ", ".join(sorted(new_scopes))),
+                    changed_by=candidate.source or f"task:{candidate.task_id}",
+                )
+                superseded.append(old["id"])
+            except (ContextVersionConflict, ContextError):
+                continue
+        return superseded
+
+    @classmethod
+    def _merge_governance_tags(cls, existing_tags: Iterable[str],
+                               incoming_tags: Iterable[str]) -> list[str]:
+        """Merge tags on dedup while replacing older commit/hash provenance."""
+        incoming_list = [str(t) for t in incoming_tags if str(t)]
+        has_new_commit = any(
+            t.lower().startswith("source-commit:") for t in incoming_list)
+        replaced_hash_paths = {
+            t.split(":", 2)[2] for t in incoming_list
+            if t.lower().startswith("target-sha256:") and len(t.split(":", 2)) == 3
+        }
+        kept: list[str] = []
+        for raw in existing_tags:
+            tag = str(raw)
+            lower = tag.lower()
+            if has_new_commit and lower.startswith("source-commit:"):
+                continue
+            if lower.startswith("target-sha256:"):
+                parts = tag.split(":", 2)
+                if len(parts) == 3 and parts[2] in replaced_hash_paths:
+                    continue
+            kept.append(tag)
+        return cls._tags(kept, incoming_list)
 
     @staticmethod
     def _clean_text(value: str, limit: int) -> str:

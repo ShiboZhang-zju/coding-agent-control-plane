@@ -33,7 +33,9 @@ from typing import Iterable
 
 from controlplane.project_context import (
     ProjectContextStore,
+    extract_scope_paths,
     is_hard_constraint,
+    normalize_scope_path,
 )
 from controlplane.store import TaskStore
 
@@ -41,6 +43,13 @@ from controlplane.store import TaskStore
 #: itself). ~6k chars is roughly 1.5k tokens: enough for background + constraints
 #: + a handful of knowledge entries, small enough to stay cheap per dispatch.
 DEFAULT_CONTEXT_BUDGET = 6000
+
+#: Deterministic Tier 2 (candidate / unverified) injection hard caps.
+#: Tier 1 (verified architecture contracts, constraints & verified knowledge)
+#: is selected first and is never crowded out by historical candidates.
+DEFAULT_MAX_CANDIDATE_ENTRIES = 3
+DEFAULT_MAX_CANDIDATE_CHARS = 1200
+DEFAULT_MAX_CANDIDATE_BODY_CHARS = 400
 
 #: Per-kind share of the budget. Constraints are exempt (always complete).
 KIND_BUDGET_SHARE = {
@@ -150,6 +159,7 @@ class BuiltContext:
     blocked: bool = False
     workspace_id: str | None = None
     workspace_root: str | None = None
+    governance: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -164,6 +174,7 @@ class BuiltContext:
             "blocked": self.blocked,
             "workspace_id": self.workspace_id,
             "workspace_root": self.workspace_root,
+            "governance": dict(self.governance),
         }
 
 
@@ -177,20 +188,27 @@ def _entry_text(entry: dict) -> str:
 
 
 class ContextBuilder:
-    """Builds the effective prompt for one project task."""
+    """Builds the effective prompt for one project task (strictly read-only)."""
 
     def __init__(self, store: TaskStore, *,
-                 budget_chars: int = DEFAULT_CONTEXT_BUDGET):
+                 budget_chars: int = DEFAULT_CONTEXT_BUDGET,
+                 max_candidate_entries: int = DEFAULT_MAX_CANDIDATE_ENTRIES,
+                 max_candidate_chars: int = DEFAULT_MAX_CANDIDATE_CHARS,
+                 max_candidate_body_chars: int = DEFAULT_MAX_CANDIDATE_BODY_CHARS):
         self.store = store
         self.context = ProjectContextStore(store)
         self.budget_chars = budget_chars
+        self.max_candidate_entries = max_candidate_entries
+        self.max_candidate_chars = max_candidate_chars
+        self.max_candidate_body_chars = max_candidate_body_chars
 
     # ------------------------------------------------------------------ #
     # relevance
     # ------------------------------------------------------------------ #
     def _score(self, entry: dict, task_tokens: set[str],
-               wanted_tags: set[str]) -> float:
-        """Cheap, explainable relevance: tags first, then keyword overlap.
+               wanted_tags: set[str],
+               declared_scopes: set[str] | None = None) -> float:
+        """Cheap, explainable relevance: scope & tags first, then keyword overlap.
 
         No embeddings, no vector store. A wrong ranking costs a slightly less
         useful prompt, never a wrong decision, because hard constraints bypass
@@ -198,6 +216,11 @@ class ContextBuilder:
         """
         score = 0.0
         tags = {t.lower() for t in (entry.get("tags") or [])}
+        if declared_scopes:
+            entry_scopes = set(extract_scope_paths(entry.get("tags") or []))
+            overlap_scopes = entry_scopes & declared_scopes
+            if overlap_scopes:
+                score += 6.0 * len(overlap_scopes)
         if wanted_tags:
             score += 3.0 * len(tags & wanted_tags)
         overlap = _tokens(_entry_text(entry)) & task_tokens
@@ -206,15 +229,25 @@ class ContextBuilder:
             score += 1.0
         return score
 
+    @staticmethod
+    def _truncate_candidate_body(body: str, limit: int) -> str:
+        text = str(body or "").strip()
+        if len(text) <= limit:
+            return text
+        suffix = "...[truncated]"
+        cut = max(1, limit - len(suffix))
+        return text[:cut].rstrip() + suffix
+
     def _select(self, entries: list[dict], task_tokens: set[str],
-                wanted_tags: set[str], budget: int) -> tuple[list[dict], list[str]]:
+                wanted_tags: set[str], budget: int, *,
+                declared_scopes: set[str] | None = None) -> tuple[list[dict], list[str]]:
         """Pick entries for one kind within ``budget`` characters."""
         warnings: list[str] = []
         if not entries:
             return [], warnings
         ranked = sorted(
             entries,
-            key=lambda e: (-self._score(e, task_tokens, wanted_tags),
+            key=lambda e: (-self._score(e, task_tokens, wanted_tags, declared_scopes),
                            e.get("title") or ""))
         chosen: list[dict] = []
         used = 0
@@ -230,7 +263,7 @@ class ContextBuilder:
         return chosen, warnings
 
     # ------------------------------------------------------------------ #
-    # build
+    # build (strictly read-only on Project Context)
     # ------------------------------------------------------------------ #
     def build(self, project_id: str, task: str, *,
               tags: Iterable[str] = (),
@@ -239,16 +272,25 @@ class ContextBuilder:
               workspace_id: str | None = None,
               extra_references: Iterable[str] = (),
               budget_chars: int | None = None,
-              isolation: str | None = None) -> BuiltContext:
+              isolation: str | None = None,
+              target_paths: Iterable[str] = (),
+              max_candidate_entries: int | None = None,
+              max_candidate_chars: int | None = None,
+              max_candidate_body_chars: int | None = None) -> BuiltContext:
         """Build the effective prompt, or report why it cannot be built.
 
-        ``prerequisites`` are tags that must exist as *verified* entries. A
-        missing one is a gap, not something to paper over.
+        Strictly read-only with respect to Project Context: never mutates
+        lifecycle status in SQLite during prompt construction.
 
-        ``isolation`` is the dispatch policy's isolation mode (``"worktree"`` /
-        ``"none"``).  It only decides which execution contract is rendered; it
-        does not change selection, so a preview and a submission with the same
-        policy produce the same bytes.
+        Stratified injection:
+        * **Tier 1** (``verified`` constraints + ``verified`` architecture /
+          background / decisions / knowledge / progress) is selected first and
+          cannot be crowded out by candidates.
+        * **Tier 2** (``candidate`` / ``unverified`` entries) is filtered to
+          ``lifecycle_status == 'active'``, gated by declared target scope when
+          target paths/scopes are provided (excluding unrelated ``m2-auto``
+          candidates), and bounded by deterministic entry-count and character
+          hard caps.
         """
         project = self.store.get_project(project_id)
         if not project:
@@ -258,9 +300,18 @@ class ContextBuilder:
 
         budget = int(budget_chars or self.budget_chars)
         wanted_tags = {t.lower() for t in tags if str(t).strip()}
+        declared_scopes = {
+            p for p in (normalize_scope_path(p) for p in target_paths) if p
+        } | set(extract_scope_paths(tags))
         task_tokens = _tokens(task)
-        ctx = self.context.get_project_context(project_id)
-        by_kind = ctx["by_kind"]
+        ctx = self.context.get_project_context(project_id, include_inactive=False)
+        active_entries = [
+            e for e in ctx["entries"]
+            if (e.get("lifecycle_status") or "active") == "active"
+        ]
+        by_kind: dict[str, list[dict]] = {}
+        for entry in active_entries:
+            by_kind.setdefault(entry["kind"], []).append(entry)
 
         gaps: list[str] = []
         warnings: list[str] = []
@@ -276,46 +327,125 @@ class ContextBuilder:
                 "remote execution is not implemented (M5)")
 
         # -- declared prerequisites ------------------------------------- #
-        verified_entries = [e for e in ctx["entries"] if e["verification"] == "verified"]
+        verified_entries = [e for e in active_entries if e["verification"] == "verified"]
         verified_tags = {t.lower() for e in verified_entries for t in (e.get("tags") or [])}
         for tag in prerequisites:
             if str(tag).lower() not in verified_tags:
                 gaps.append(
                     f"prerequisite {tag!r} has no verified project context entry")
 
-        hard = [e for e in ctx["entries"] if is_hard_constraint(e)]
+        hard = [e for e in active_entries if is_hard_constraint(e)]
         if require_verified_constraints and not hard:
             gaps.append(
                 "task declares require_verified_constraints but the project has no "
                 "verified constraint entry")
 
-        # -- selection --------------------------------------------------- #
-        sections: dict[str, list[dict]] = {}
+        # -- Tier 1 selection (verified contracts & verified knowledge) -- #
+        sections: dict[str, list[dict]] = {kind: [] for kind in RENDER_ORDER}
+        tier2_pool: list[tuple[str, dict]] = []
         for kind in SECTION_ORDER:
             entries = by_kind.get(kind, [])
             if kind == "constraints":
-                # Only verified constraints are policy.  They are injected in
+                # Only verified constraints are policy. They are injected in
                 # full even when that exceeds the ordinary relevance budget;
                 # silently dropping one would change the project's rules.
-                sections[kind] = [
+                sections["constraints"] = [
                     entry for entry in entries if is_hard_constraint(entry)]
-                notes, kind_warnings = self._select(
-                    [entry for entry in entries
-                     if not is_hard_constraint(entry)],
-                    task_tokens, wanted_tags,
-                    max(200, int(budget * KIND_BUDGET_SHARE["constraints"])))
-                sections["unverified_constraints"] = notes
-                warnings.extend(kind_warnings)
+                for entry in entries:
+                    if not is_hard_constraint(entry):
+                        tier2_pool.append(("unverified_constraints", entry))
                 continue
+            tier1 = [e for e in entries if e.get("verification") == "verified"]
+            tier2 = [e for e in entries if e.get("verification") != "verified"]
             share = KIND_BUDGET_SHARE.get(kind, 0.1)
-            chosen, kind_warnings = self._select(
-                entries, task_tokens, wanted_tags, max(200, int(budget * share)))
-            sections[kind] = chosen
+            chosen_t1, kind_warnings = self._select(
+                tier1, task_tokens, wanted_tags, max(200, int(budget * share)),
+                declared_scopes=declared_scopes)
+            sections[kind] = chosen_t1
             warnings.extend(kind_warnings)
+            for entry in tier2:
+                tier2_pool.append((kind, entry))
 
+        # -- Tier 2 selection (scope gate + deterministic hard caps) ----- #
+        cand_entry_limit = max(
+            0, int(self.max_candidate_entries if max_candidate_entries is None
+                   else max_candidate_entries))
+        cand_char_limit = max(
+            0, int(self.max_candidate_chars if max_candidate_chars is None
+                   else max_candidate_chars))
+        cand_body_limit = max(
+            40, int(self.max_candidate_body_chars if max_candidate_body_chars is None
+                    else max_candidate_body_chars))
+        effective_cand_chars = (
+            min(cand_char_limit, max(200, budget)) if cand_char_limit > 0 else 0
+        )
+
+        scope_filtered = 0
+        eligible_tier2: list[tuple[int, float, float, str, str, str, dict]] = []
+        for section_name, entry in tier2_pool:
+            entry_tags = entry.get("tags") or []
+            is_auto = "m2-auto" in entry_tags
+            entry_scopes = set(extract_scope_paths(entry_tags))
+            overlap_count = (
+                len(entry_scopes & declared_scopes) if declared_scopes else 0
+            )
+            if declared_scopes and is_auto and overlap_count == 0:
+                scope_filtered += 1
+                continue
+            rel_score = self._score(
+                entry, task_tokens, wanted_tags, declared_scopes)
+            updated_at = float(entry.get("updated_at") or 0.0)
+            eligible_tier2.append((
+                overlap_count,
+                rel_score,
+                updated_at,
+                str(entry.get("title") or ""),
+                str(entry.get("id") or ""),
+                section_name,
+                entry,
+            ))
+
+        # Higher scope overlap first, then relevance score, then recency,
+        # then deterministic tie-breakers (title, id).
+        eligible_tier2.sort(
+            key=lambda row: (-row[0], -row[1], -row[2], row[3], row[4]))
+
+        tier2_chosen = 0
+        tier2_chars = 0
+        cap_omitted = 0
+        for _, _, _, _, _, section_name, entry in eligible_tier2:
+            if tier2_chosen >= cand_entry_limit:
+                cap_omitted += 1
+                continue
+            rendered_body = self._truncate_candidate_body(
+                str(entry.get("body") or ""), cand_body_limit)
+            cost = len(str(entry.get("title") or "")) + len(rendered_body) + 8
+            if effective_cand_chars <= 0 or tier2_chars + cost > effective_cand_chars:
+                cap_omitted += 1
+                continue
+            copy_entry = dict(entry)
+            copy_entry["body"] = rendered_body
+            sections[section_name].append(copy_entry)
+            tier2_chosen += 1
+            tier2_chars += cost
+
+        if scope_filtered:
+            warnings.append(
+                f"candidate scope gate filtered {scope_filtered} unrelated "
+                f"m2-auto entry(ies) (declared scopes: "
+                + ", ".join(sorted(declared_scopes)) + ")")
+        if cap_omitted:
+            warnings.append(
+                f"candidate tier cap omitted {cap_omitted} entry(ies) "
+                f"(limit={cand_entry_limit} entries, {effective_cand_chars} chars)")
+
+        tier1_count = sum(
+            1 for entries in sections.values() for e in entries
+            if e.get("verification") == "verified"
+        )
         used_refs: list[str] = []
-        for kind, entries in sections.items():
-            for entry in entries:
+        for kind in RENDER_ORDER:
+            for entry in sections.get(kind) or []:
                 if entry["id"] not in used_refs:
                     used_refs.append(entry["id"])
 
@@ -333,6 +463,16 @@ class ContextBuilder:
             blocked=bool(gaps),
             workspace_id=workspace["id"],
             workspace_root=str(root),
+            governance={
+                "tier1_count": tier1_count,
+                "tier2_count": tier2_chosen,
+                "tier2_chars": tier2_chars,
+                "scope_filtered": scope_filtered,
+                "cap_omitted": cap_omitted,
+                "declared_scopes": sorted(declared_scopes),
+                "max_candidate_entries": cand_entry_limit,
+                "max_candidate_chars": effective_cand_chars,
+            },
         )
         return built
 

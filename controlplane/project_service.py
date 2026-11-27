@@ -435,8 +435,27 @@ class ProjectService:
         project = self.store.get_project(project_id) if project_id else None
         return ControlPlane._project_policy(project) or self.plane.policy
 
+    @staticmethod
+    def _assertion_target_paths(
+        assertions: Iterable[ArtifactAssertion | dict],
+    ) -> list[str]:
+        file_kinds = {"file_exists", "file_contains", "path_absent"}
+        out: list[str] = []
+        for item in assertions or ():
+            if isinstance(item, ArtifactAssertion):
+                kind, target = item.kind, item.target
+            elif isinstance(item, dict):
+                kind, target = item.get("kind"), item.get("target")
+            else:
+                continue
+            if kind in file_kinds and target:
+                out.append(str(target))
+        return out
+
     def build_task_context(self, project_id: str, task: str, *,
                            isolation: str | None = None,
+                           assertions: Iterable[ArtifactAssertion | dict] = (),
+                           target_paths: Iterable[str] = (),
                            **kwargs) -> BuiltContext:
         """Build (but do not submit) the effective prompt. Useful for previews.
 
@@ -446,7 +465,13 @@ class ProjectService:
         if isolation is None:
             isolation = self._effective_policy(None, project_id).isolation
         kwargs.pop("isolation", None)
-        return self.builder.build(project_id, task, isolation=isolation, **kwargs)
+        merged_targets = [
+            *list(target_paths),
+            *self._assertion_target_paths(assertions),
+        ]
+        return self.builder.build(
+            project_id, task, isolation=isolation,
+            target_paths=merged_targets, **kwargs)
 
     def submit_project_task(self, project_id: str, task: str, *,
                             assertions: Iterable[ArtifactAssertion | dict] = (),
@@ -461,7 +486,8 @@ class ProjectService:
                             policy: DispatchPolicy | dict | None = None,
                             timeout_s: int = 900,
                             metadata: dict | None = None,
-                            allow_blocked: bool = False) -> dict:
+                            allow_blocked: bool = False,
+                            target_paths: Iterable[str] = ()) -> dict:
         """Build the project context, freeze the prompt, then enqueue.
 
         Ordering matters and is the whole point:
@@ -495,6 +521,14 @@ class ProjectService:
                 "and fail; use ControlPlane.enqueue with a raw command for shell "
                 "jobs without project context injection")
 
+        assertion_objs = [
+            a if isinstance(a, ArtifactAssertion) else ArtifactAssertion(**a)
+            for a in assertions]
+        merged_targets = [
+            *list(target_paths),
+            *self._assertion_target_paths(assertion_objs),
+        ]
+
         # The contract in the prompt must describe the policy that will really be
         # used, and that is not necessarily the caller's argument: ``enqueue``
         # falls back to the project's own policy, then the control plane default.
@@ -505,13 +539,10 @@ class ProjectService:
             project_id, task, tags=tags, prerequisites=prerequisites,
             require_verified_constraints=require_verified_constraints,
             workspace_id=workspace_id, extra_references=extra_references,
-            isolation=effective_policy.isolation)
+            isolation=effective_policy.isolation,
+            target_paths=merged_targets)
         if built.blocked and not allow_blocked:
             raise ContextBuildBlocked(built.gaps, built)
-
-        assertion_objs = [
-            a if isinstance(a, ArtifactAssertion) else ArtifactAssertion(**a)
-            for a in assertions]
 
         scope = {"workspace_id": built.workspace_id,
                  "context_version": built.context_version}

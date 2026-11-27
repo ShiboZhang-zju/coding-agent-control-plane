@@ -917,10 +917,12 @@ class ProjectRecall:
                 project_id, limit=MAX_RELATION_SCAN + 1),
             "project Goal")
 
-    def _context_rows(self, project_id: str) -> list[dict]:
+    def _context_rows(self, project_id: str, *,
+                      include_inactive: bool = False) -> list[dict]:
         return self._bounded_rows(
             self.store.context_entries(
-                project_id, limit=MAX_RELATION_SCAN + 1),
+                project_id, include_inactive=include_inactive,
+                limit=MAX_RELATION_SCAN + 1),
             "project Context Entry")
 
     def _attempts(self, task_id: str) -> list[dict]:
@@ -1188,6 +1190,8 @@ class ProjectRecall:
                 (obj.get("tags") or [])[:limit], per_string=200,
                 max_items=limit),
             "verification": obj.get("verification"),
+            "lifecycle_status": obj.get("lifecycle_status") or "active",
+            "superseded_by": obj.get("superseded_by"),
             "security_domain": obj.get("security_domain"),
             "evidence_refs": budget.value(
                 [self._external_ref(

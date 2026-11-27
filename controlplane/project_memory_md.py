@@ -179,7 +179,8 @@ class ProjectMemoryMarkdown:
         if not project:
             raise KeyError(f"no project {project_id}")
         memory, entries_dir = self._prepare_export_dirs(project_id)
-        context = self.context.get_project_context(project_id)
+        context = self.context.get_project_context(
+            project_id, include_inactive=False)
         entries = sorted(
             context["entries"],
             key=lambda entry: (
@@ -513,6 +514,11 @@ class ProjectMemoryMarkdown:
         if current.get("verification") == "verified" and changes:
             policy_errors.append(
                 "verified entries require a separate review/re-verification flow")
+        lifecycle = str(current.get("lifecycle_status") or "active")
+        if lifecycle != "active":
+            policy_errors.append(
+                f"entry lifecycle_status is {lifecycle!r}; inactive entries "
+                "cannot be modified or revived via Markdown apply")
         can_apply = bool(changes) and not version_conflict and not policy_errors
         digest_payload = {
             "project_id": project_id,

@@ -230,7 +230,10 @@ CREATE TABLE IF NOT EXISTS project_context_entries (
     evidence_refs TEXT,
     version INTEGER NOT NULL,
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    lifecycle_status TEXT NOT NULL DEFAULT 'active',
+    superseded_by TEXT,
+    content_fingerprint TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_context_project_title
     ON project_context_entries(project_id, kind, title);
@@ -556,6 +559,11 @@ class TaskStore:
                            "context_version": "INTEGER",
                            "context_entry_refs": "TEXT"},
             "session_references": {"node_id": "TEXT"},
+            "project_context_entries": {
+                "lifecycle_status": "TEXT NOT NULL DEFAULT 'active'",
+                "superseded_by": "TEXT",
+                "content_fingerprint": "TEXT",
+            },
         }
         for table, wanted in tables.items():
             have = {r["name"] for r in
@@ -590,6 +598,15 @@ class TaskStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_session_refs_lookup "
             "ON session_references(project_id, worker_instance_id, adapter, session_id)")
+        try:
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_context_project_lifecycle "
+                "ON project_context_entries(project_id, lifecycle_status, kind, updated_at DESC)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_context_project_fingerprint "
+                "ON project_context_entries(project_id, kind, content_fingerprint)")
+        except sqlite3.Error:
+            pass
         self._conn.commit()
         self._backfill_default_workspaces()
 
@@ -1726,6 +1743,16 @@ class TaskStore:
                 " VALUES (?,?,?)", (project_id, version, now))
         return version
 
+    def _context_table_columns(self) -> set[str]:
+        """Lazy read-only column introspection for legacy ledger compatibility."""
+        cols = getattr(self, "_cached_context_columns", None)
+        if cols is None:
+            rows = self._conn.execute(
+                "PRAGMA table_info(project_context_entries)").fetchall()
+            cols = {row["name"] for row in rows}
+            self._cached_context_columns = cols
+        return cols
+
     @_synchronized
     def insert_context_entry(self, entry: dict) -> dict:
         """Insert one entry and bump the project context version atomically."""
@@ -1733,15 +1760,19 @@ class TaskStore:
         now = time.time()
         entry_id = entry.get("id") or ("ctx-" + uuid.uuid4().hex[:12])
         version = self._bump_context_version(entry["project_id"])
+        lifecycle = entry.get("lifecycle_status") or "active"
+        superseded_by = entry.get("superseded_by") or None
+        fingerprint = entry.get("content_fingerprint") or ""
         self._conn.execute(
             "INSERT INTO project_context_entries (id, project_id, kind, title, body,"
             " tags, verification, security_domain, source, evidence_refs, version,"
-            " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " created_at, updated_at, lifecycle_status, superseded_by,"
+            " content_fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (entry_id, entry["project_id"], entry["kind"], entry["title"],
              entry["body"], _dump(entry.get("tags") or []),
              entry["verification"], entry["security_domain"],
              entry.get("source") or "", _dump(entry.get("evidence_refs") or []),
-             version, now, now))
+             version, now, now, lifecycle, superseded_by, fingerprint))
         self._conn.commit()
         return self.get_context_entry(entry_id) or {}
 
@@ -1760,9 +1791,30 @@ class TaskStore:
         return self._row_to_context_entry(row) if row else None
 
     @_synchronized
+    def context_entry_by_fingerprint(self, project_id: str, kind: str,
+                                     content_fingerprint: str, *,
+                                     include_inactive: bool = False) -> dict | None:
+        """Find the latest context entry matching a normalized semantic fingerprint."""
+        if not content_fingerprint:
+            return None
+        cols = self._context_table_columns()
+        if "content_fingerprint" not in cols:
+            return None
+        sql = ("SELECT * FROM project_context_entries "
+               "WHERE project_id=? AND kind=? AND content_fingerprint=?")
+        params: list[Any] = [project_id, kind, content_fingerprint]
+        if not include_inactive and "lifecycle_status" in cols:
+            sql += " AND COALESCE(lifecycle_status, 'active') = 'active'"
+        sql += " ORDER BY updated_at DESC LIMIT 1"
+        row = self._conn.execute(sql, params).fetchone()
+        return self._row_to_context_entry(row) if row else None
+
+    @_synchronized
     def context_entries(self, project_id: str, *, kind: str | None = None,
                         include_shared: bool = True,
+                        include_inactive: bool = False,
                         limit: int | None = None) -> list[dict]:
+        cols = self._context_table_columns()
         sql = "SELECT * FROM project_context_entries WHERE project_id=?"
         params: list[Any] = [project_id]
         if kind:
@@ -1770,6 +1822,8 @@ class TaskStore:
             params.append(kind)
         if not include_shared:
             sql += " AND security_domain='local'"
+        if not include_inactive and "lifecycle_status" in cols:
+            sql += " AND COALESCE(lifecycle_status, 'active') = 'active'"
         sql += " ORDER BY kind ASC, updated_at DESC"
         if limit is not None:
             sql += " LIMIT ?"
@@ -1799,7 +1853,8 @@ class TaskStore:
                 return None
             previous = self._row_to_context_entry(row)
             allowed = {"kind", "title", "body", "tags", "verification",
-                       "security_domain", "source", "evidence_refs"}
+                       "security_domain", "source", "evidence_refs",
+                       "lifecycle_status", "superseded_by", "content_fingerprint"}
             unknown = set(changes) - allowed
             if unknown:
                 raise ValueError(
@@ -1962,6 +2017,9 @@ class TaskStore:
         entry = dict(row)
         entry["tags"] = _load(entry.get("tags"), [])
         entry["evidence_refs"] = _load(entry.get("evidence_refs"), [])
+        entry["lifecycle_status"] = entry.get("lifecycle_status") or "active"
+        entry["superseded_by"] = entry.get("superseded_by") or None
+        entry["content_fingerprint"] = entry.get("content_fingerprint") or ""
         return entry
 
     def close(self) -> None:
