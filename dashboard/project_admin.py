@@ -23,6 +23,7 @@ work in it will be dispatched.
 """
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,19 @@ from .ledger import NameOnlyAdapter
 
 MAX_ROOT_CHARS = 4096
 MAX_NAME_CHARS = 120
+DEFAULT_ADAPTER_ENV = "CP_DEFAULT_ADAPTER"
+_COMPAT_FALLBACK_ADAPTER = "codebuddy"
+
+
+def resolve_default_adapter(explicit: str | None = None) -> str:
+    """Resolve the server-configured default worker adapter (never browser-supplied)."""
+    candidate = (
+        explicit
+        if explicit is not None
+        else os.environ.get(DEFAULT_ADAPTER_ENV, "")
+    )
+    cleaned = str(candidate or "").strip()
+    return cleaned or _COMPAT_FALLBACK_ADAPTER
 
 #: Names are labels, not paths: control characters and both separators are
 #: refused so a name can never be mistaken for a root in logs or projections.
@@ -109,10 +123,12 @@ def _reject_nested(store: TaskStore, candidate: Path) -> None:
 
 
 def register_project(ledger_path: Path | str, *, root: Any,
-                     name: Any) -> dict[str, Any]:
+                     name: Any,
+                     default_adapter: str | None = None) -> dict[str, Any]:
     """Register one local Git root and return a narrow, operator-facing view."""
     clean_name = _clean_name(name)
     candidate = _clean_root(root)
+    resolved_adapter = resolve_default_adapter(default_adapter)
 
     store = TaskStore(ledger_path)
     try:
@@ -139,7 +155,7 @@ def register_project(ledger_path: Path | str, *, root: Any,
         plane = ControlPlane(NameOnlyAdapter("dashboard-admin"), store)
         row = plane.register_project(
             clean_name, str(candidate),
-            default_adapter="codebuddy",
+            default_adapter=resolved_adapter,
             policy=AGENT_WORKTREE,
             concurrency_limit=1,
             active=True)

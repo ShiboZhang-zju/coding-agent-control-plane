@@ -25,6 +25,7 @@ from adapters.base import (
     TaskState,
     UnsupportedOperation,
     Verdict,
+    adapter_bookkeeping_prefixes,
 )
 from controlplane.context_update import ProjectContextUpdateLoop
 from controlplane.handoff import verify_checkpoint_ref
@@ -205,6 +206,10 @@ class ControlPlane:
         """Register an in-transaction callback for terminal WorkItem commits."""
         if hook not in self._terminal_hooks:
             self._terminal_hooks.append(hook)
+
+    def _bookkeeping_prefixes(self) -> tuple[str, ...]:
+        """Vendor-neutral lookup of worker bookkeeping prefixes via Adapter contract."""
+        return adapter_bookkeeping_prefixes(self.adapter)
 
     def _fire_terminal_hooks(self, saved: dict) -> None:
         if not self._terminal_hooks or not saved:
@@ -675,7 +680,10 @@ class ControlPlane:
         if policy.requires_approval() and not approval:
             approval = self._matching_approval(policy, digest, record["cwd"], required=True)
 
-        baseline = capture_baseline(record["cwd"], assertions)
+        baseline = capture_baseline(
+            record["cwd"], assertions,
+            ignore_prefixes=self._bookkeeping_prefixes(),
+        )
         record = self.store.update(task_id, baseline=baseline,
                                    queue_status="dispatching",
                                    state=TaskState.QUEUED.value)
@@ -1424,7 +1432,11 @@ class ControlPlane:
                 ),
             }
 
-        results = check_all(eval_cwd, assertions, eval_baseline) if eval_cwd else []
+        bookkeeping = self._bookkeeping_prefixes()
+        results = (
+            check_all(eval_cwd, assertions, eval_baseline, ignore_prefixes=bookkeeping)
+            if eval_cwd else []
+        )
         violations: list[dict] = []
         if observed_cwd:
             has_behavioral = any(a.kind == "command_exit_zero" for a in assertions)
@@ -1442,7 +1454,7 @@ class ControlPlane:
                         observed_cwd, baseline,
                         allowed_paths=[*declared, *task_scope],
                         allowed_prefixes=(
-                            ".codebuddy/", ".pytest_cache/", "__pycache__/",
+                            *bookkeeping, ".pytest_cache/", "__pycache__/",
                             *scope_prefixes,
                         ),
                     )
@@ -1452,12 +1464,12 @@ class ControlPlane:
                     violations += side_effects(
                         observed_cwd, baseline,
                         allowed_paths=declared,
-                        allowed_prefixes=(".codebuddy/",),
+                        allowed_prefixes=bookkeeping,
                         check_local=False,
                     )
             else:
                 violations += side_effects(observed_cwd, baseline, allowed_paths=declared,
-                                           allowed_prefixes=(".codebuddy/",))
+                                           allowed_prefixes=bookkeeping)
         verdict = verdict_for(snap.state, snap.state is not TaskState.UNKNOWN, results, violations)
 
         patch = {

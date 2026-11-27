@@ -90,6 +90,10 @@ class CodeBuddyAdapter:
 
     name = "codebuddy"
 
+    def bookkeeping_prefixes(self) -> tuple[str, ...]:
+        """CodeBuddy stores isolated worktrees and job bookkeeping under `.codebuddy/`."""
+        return (".codebuddy/",)
+
     def __init__(self, api: Api | None = None, autologin: bool = True):
         self.api = api or Api()
         if autologin and not self.api.token:

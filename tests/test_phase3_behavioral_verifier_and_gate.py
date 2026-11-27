@@ -405,13 +405,13 @@ def test_d_noop_against_preexisting_passing_tests_is_inconclusive(tmp_path: Path
         immutable_paths=["tests/test_calc.py"],
         timeout_s=30,
     )
-    baseline = capture_baseline(str(repo), [assertion])
+    baseline = capture_baseline(str(repo), [assertion], ignore_prefixes=(".codebuddy/",))
 
     # Worker touches ONLY bookkeeping under .codebuddy/ (no real code change!)
     (repo / ".codebuddy").mkdir(exist_ok=True)
     (repo / ".codebuddy" / "session.json").write_text('{"ok": true}', encoding="utf-8")
 
-    results = check_all(str(repo), [assertion], baseline)
+    results = check_all(str(repo), [assertion], baseline, ignore_prefixes=(".codebuddy/",))
     res = results[0]
     assert res["command_executed"] is True
     assert res["exit_code"] == 0

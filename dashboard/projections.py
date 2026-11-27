@@ -27,6 +27,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from adapters.base import TaskState, Verdict
+from ld.portfolio import ABNORMAL_VERDICTS, goal_status_counts
 
 from .ledger import LedgerSession, ProjectNotFound
 
@@ -142,14 +143,6 @@ def goal_task_links(goal: dict, tasks: list[dict]) -> dict:
         "linked_verified_count": sum(
             1 for task in linked if task.get("verdict") == "verified"),
     }
-
-
-def goal_status_counts(goals: list[dict]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for goal in goals:
-        status = str(goal.get("status") or "unknown")
-        counts[status] = counts.get(status, 0) + 1
-    return counts
 
 
 #: How many linked WorkItems one handling view lists.  The count stays exact;
@@ -423,7 +416,7 @@ def attention_items(*, project_id: str, project_name: str,
     seen = {item["object_id"] for item in items if item["kind"] == "work_item"}
     for task in progress.get("recent_tasks") or []:
         verdict = task.get("verdict")
-        if verdict not in (Verdict.REJECTED.value, Verdict.INCONCLUSIVE.value):
+        if verdict not in ABNORMAL_VERDICTS:
             continue
         if task.get("task_id") in seen:
             continue

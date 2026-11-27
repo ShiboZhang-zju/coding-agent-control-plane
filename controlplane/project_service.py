@@ -30,7 +30,13 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from adapters.base import ArtifactAssertion, DispatchPolicy, TaskState, Verdict
+from adapters.base import (
+    ArtifactAssertion,
+    DispatchPolicy,
+    TaskState,
+    Verdict,
+    adapter_bookkeeping_prefixes,
+)
 from controlplane.context_builder import (
     BuiltContext,
     ContextBuildBlocked,
@@ -275,7 +281,11 @@ class ProjectService:
         self.context = ProjectContextStore(self.store)
         self.builder = (ContextBuilder(self.store, budget_chars=budget_chars)
                         if budget_chars else ContextBuilder(self.store))
-        self.handoffs = HandoffPlanner(self.store, self.builder)
+        self.handoffs = HandoffPlanner(
+            self.store,
+            self.builder,
+            bookkeeping_prefixes=adapter_bookkeeping_prefixes(plane.adapter),
+        )
 
     # ------------------------------------------------------------------ #
     # queries

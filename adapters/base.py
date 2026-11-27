@@ -1,8 +1,8 @@
 """Vendor-neutral Worker Adapter contract for the coding-agent control plane.
 
 Design rules (see docs/adapter-contract.md):
-  1. Nothing in this module may reference a specific vendor. No CodeBuddy types,
-     no vendor field names, no vendor state strings.
+  1. Nothing in this module may reference a specific vendor. No vendor-specific
+     types, no vendor field names, no vendor state strings.
   2. A worker's *reported* terminal state is not an acceptance decision.
      `TaskSnapshot.worker_state` is what the worker claims; `TaskSnapshot.verdict`
      is what the control plane verified. They are deliberately separate fields.
@@ -297,6 +297,35 @@ class WorkerAdapter(Protocol):
     def collect_artifacts(self, task_id: str) -> list[str]:
         """Enumerate observable artifacts (files, commits, logs)."""
 
+    def bookkeeping_prefixes(self) -> tuple[str, ...]:
+        """Workspace-relative directory prefixes reserved for worker bookkeeping.
+
+        Control-plane verification and handoff filters read this contract
+        instead of hardcoding vendor directory names. Default is empty ``()``.
+        """
+
     def reconcile(self) -> dict:
         """Re-query the worker and repair local state. Reports what changed and
         which tasks are now `lost`."""
+
+
+def adapter_bookkeeping_prefixes(adapter: Any) -> tuple[str, ...]:
+    """Read vendor-specific bookkeeping prefixes from an adapter (default empty)."""
+    fn = getattr(adapter, "bookkeeping_prefixes", None)
+    if not callable(fn):
+        return ()
+    raw = fn()
+    if not raw:
+        return ()
+    out: list[str] = []
+    for item in raw:
+        text = str(item).strip().replace("\\", "/")
+        while text.startswith("./"):
+            text = text[2:]
+        if not text:
+            continue
+        if not text.endswith("/"):
+            text += "/"
+        if text not in out:
+            out.append(text)
+    return tuple(out)

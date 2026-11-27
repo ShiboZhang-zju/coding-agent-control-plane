@@ -25,18 +25,30 @@ from controlplane.store import TaskStore
 from controlplane.verify import worktree_fingerprint
 
 # Tool caches are never part of a handed-over code state.
+# Worker-specific bookkeeping prefixes come from ``adapter.bookkeeping_prefixes()``.
 _CACHE_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-               ".codebuddy", ".tox", ".nox"}
+               ".tox", ".nox"}
 _CACHE_SUFFIXES = (".pyc", ".pyo")
 # Anything that looks like a secret blocks automatic handoff (fail closed).
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks")
 _SENSITIVE_NAME_PARTS = ("credential", "secret", "id_rsa", "id_ed25519", "id_ecdsa")
 
 
-def _is_cache_path(path: str) -> bool:
-    parts = PurePosixPath(path.replace("\\", "/")).parts
+def _is_cache_path(path: str, extra_prefixes: Iterable[str] = ()) -> bool:
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    for prefix in extra_prefixes or ():
+        clean = str(prefix).strip().replace("\\", "/")
+        while clean.startswith("./"):
+            clean = clean[2:]
+        if clean and not clean.endswith("/"):
+            clean += "/"
+        if clean and norm.startswith(clean):
+            return True
+    parts = PurePosixPath(norm).parts
     return (any(part in _CACHE_DIRS for part in parts)
-            or path.lower().endswith(_CACHE_SUFFIXES))
+            or norm.lower().endswith(_CACHE_SUFFIXES))
 
 
 def _is_sensitive_path(path: str) -> bool:
@@ -296,9 +308,16 @@ class PreparedHandoff:
 class HandoffPlanner:
     """Read-only preparation over the Ledger, Git and Project Context."""
 
-    def __init__(self, store: TaskStore, builder: ContextBuilder):
+    def __init__(
+        self,
+        store: TaskStore,
+        builder: ContextBuilder,
+        *,
+        bookkeeping_prefixes: Iterable[str] = (),
+    ):
         self.store = store
         self.builder = builder
+        self._bookkeeping_prefixes = tuple(bookkeeping_prefixes or ())
 
     def prepare(self, source_work_item_id: str, task: str, *,
                 target_workspace_id: str | None = None,
@@ -666,9 +685,10 @@ class HandoffPlanner:
         if current is None:
             raise HandoffNotReady([f"cannot read source worktree state: {worktree}"])
         accepted = (source.get("metadata") or {}).get("acceptance_snapshot")
+        extra_prefixes = self._bookkeeping_prefixes
         if accepted is None:
             unaccounted = [entry[1] for entry in current["entries"]
-                           if not _is_cache_path(entry[1])]
+                           if not _is_cache_path(entry[1], extra_prefixes)]
             if unaccounted:
                 raise HandoffNotReady([
                     "source worktree has uncommitted changes but no acceptance "
@@ -683,7 +703,8 @@ class HandoffPlanner:
         def significant(entries) -> list[list]:
             # Tool caches (e.g. a pytest run after acceptance) are neither
             # handed over nor evidence that the accepted code changed.
-            return [list(e) for e in entries or [] if not _is_cache_path(e[1])]
+            return [list(e) for e in entries or []
+                    if not _is_cache_path(e[1], extra_prefixes)]
 
         if (current["head"] != accepted.get("head")
                 or significant(current["entries"]) != significant(accepted.get("entries"))):
@@ -696,8 +717,10 @@ class HandoffPlanner:
             raise HandoffNotReady([
                 "accepted source state contains sensitive-looking files that must "
                 "not be handed over automatically: " + ", ".join(sensitive[:10])])
-        skipped = [e[1] for e in accepted["entries"] if _is_cache_path(e[1])]
-        included = [e for e in accepted["entries"] if not _is_cache_path(e[1])]
+        skipped = [e[1] for e in accepted["entries"]
+                   if _is_cache_path(e[1], extra_prefixes)]
+        included = [e for e in accepted["entries"]
+                    if not _is_cache_path(e[1], extra_prefixes)]
         base = accepted["head"]
         if not included:
             return {"commit": base, "base": base, "synthetic": False,
