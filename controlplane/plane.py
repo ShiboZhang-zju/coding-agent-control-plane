@@ -1405,6 +1405,30 @@ class ControlPlane:
         adapter = task.get("adapter") or (task.get("metadata") or {}).get("adapter")
         return not adapter or adapter == self.adapter.name
 
+    @staticmethod
+    def _can_rescue_non_blocking_permission_denial(
+        snap: TaskSnapshot, results: list[dict], violations: list[dict],
+    ) -> bool:
+        """Return True iff FAILED came solely from a text permission-denial scan on a verified delivery."""
+        if snap.state is not TaskState.FAILED:
+            return False
+        snap_warnings = [str(w) for w in (snap.warnings or [])]
+        if not snap_warnings or not all(w.startswith("PERMISSION_DENIED:") for w in snap_warnings):
+            return False
+        meta = snap.metadata if isinstance(snap.metadata, dict) else {}
+        if "state_downgraded_by" in meta and meta.get("state_downgraded_by") != "text_permission_denial":
+            return False
+        exit_code = meta.get("exit_code")
+        if exit_code is not None and (isinstance(exit_code, bool) or exit_code != 0):
+            return False
+        if not results or violations:
+            return False
+        if any(r.get("tampered") or r.get("timed_out") for r in results):
+            return False
+        if not any(r.get("owned") is True for r in results):
+            return False
+        return verdict_for(TaskState.SUCCEEDED, True, results, violations) is Verdict.VERIFIED
+
     def _snapshot_patch(self, task_id: str, snap: TaskSnapshot) -> dict:
         # task_id is passed explicitly: after an adapter/plane restart the adapter
         # has no in-memory job->task map, so `snap.task_id` degrades to the worker
@@ -1470,12 +1494,30 @@ class ControlPlane:
             else:
                 violations += side_effects(observed_cwd, baseline, allowed_paths=declared,
                                            allowed_prefixes=bookkeeping)
-        verdict = verdict_for(snap.state, snap.state is not TaskState.UNKNOWN, results, violations)
+        incoming_warnings = [str(w) for w in (snap.warnings or [])]
+        effective_state = snap.state
+        if self._can_rescue_non_blocking_permission_denial(snap, results, violations):
+            effective_state = TaskState.SUCCEEDED
+            verdict = Verdict.VERIFIED
+            incoming_warnings = [
+                (
+                    "PERMISSION_DENIED_NON_BLOCKING_WARNING: "
+                    f"{w[len('PERMISSION_DENIED:'):].strip()} "
+                    "(preserved verified delivery: owned=True and all assertions passed)"
+                )
+                if w.startswith("PERMISSION_DENIED:")
+                else w
+                for w in incoming_warnings
+            ]
+        else:
+            verdict = verdict_for(
+                snap.state, snap.state is not TaskState.UNKNOWN, results, violations
+            )
 
         patch = {
-            "state": snap.state.value,
+            "state": effective_state.value,
             "verdict": verdict.value,
-            "queue_status": self._queue_status_for(snap.state),
+            "queue_status": self._queue_status_for(effective_state),
             # Session/worktree/checkpoint fields are provenance.  Some Workers
             # omit them from later/terminal snapshots; absence is not evidence
             # that an already observed identity disappeared.
@@ -1491,11 +1533,6 @@ class ControlPlane:
             "assertion_results": results,
             "worker_metadata": snap.metadata,
         }
-        # Adapter-side warnings are facts about the attempt (e.g. the Worker was
-        # refused a tool because no approval prompt can be answered). They must
-        # reach the Ledger, otherwise the only visible outcome is "succeeded"
-        # plus missing artifacts, which hides the actual cause from the operator.
-        incoming_warnings = [str(w) for w in (snap.warnings or [])]
         for item in results:
             if item.get("tampered"):
                 paths_str = ",".join(str(p) for p in (item.get("tampered_paths") or []))

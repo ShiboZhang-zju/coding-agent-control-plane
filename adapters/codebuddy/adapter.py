@@ -280,12 +280,30 @@ class CodeBuddyAdapter:
             warnings.append(
                 "WORKER_NOT_AUTHENTICATED: the job ended because the Worker had no "
                 f"usable login (marker={auth_block['marker']!r}); nothing was executed")
-        if (denial or auth_block) and state is TaskState.SUCCEEDED:
-            # `done` here means "the process settled", not "the work happened".
-            # The task was blocked before it could produce anything, so the
-            # normalized state must say failed; the Verifier would otherwise be
-            # the only thing standing between this and a false success.
+
+        exec_obj = job.get("exec") if isinstance(job.get("exec"), dict) else {}
+        out_obj = job.get("output") if isinstance(job.get("output"), dict) else {}
+        exit_code = job.get("exitCode")
+        if exit_code is None:
+            exit_code = exec_obj.get("exitCode")
+        if exit_code is None:
+            exit_code = out_obj.get("exitCode")
+
+        was_succeeded = state is TaskState.SUCCEEDED
+        state_downgraded_by: str | None = None
+        if (denial or auth_block) and was_succeeded:
+            # `done` here means "the process settled", not necessarily "the work
+            # happened". Adapter reports FAILED + PERMISSION_DENIED; ControlPlane
+            # only rescues if Verifier proves owned changes + all assertions pass.
             state = TaskState.FAILED
+            if (
+                denial
+                and not auth_block
+                and not job.get("waitingFor")
+                and not job.get("block")
+                and (exit_code is None or (not isinstance(exit_code, bool) and exit_code == 0))
+            ):
+                state_downgraded_by = "text_permission_denial"
 
         snap = TaskSnapshot(
             task_id=task_id or (req.task_id if req else job_id),
@@ -302,15 +320,19 @@ class CodeBuddyAdapter:
             started_at=(started / 1000.0) if started else None,
             finished_at=(finished / 1000.0) if finished else None,
             detail=job.get("detail") or "",
-            metadata={"codebuddy": {
-                "state": job.get("state"), "status": job.get("status"), "tempo": job.get("tempo"),
-                "alive": alive, "settled": settled, "waitingFor": job.get("waitingFor"),
-                "needs": job.get("needs"), "block": job.get("block"),
-                "kind": job.get("kind"), "exec": job.get("exec"),
-                "logPath": job.get("logPath"), "webUrl": job.get("webUrl"),
-                "initialSessionId": job.get("initialSessionId"),
-                "stale_s": round(stale_s, 1), "lost_candidate": lost_candidate,
-            }},
+            metadata={
+                "exit_code": exit_code,
+                "state_downgraded_by": state_downgraded_by,
+                "codebuddy": {
+                    "state": job.get("state"), "status": job.get("status"), "tempo": job.get("tempo"),
+                    "alive": alive, "settled": settled, "waitingFor": job.get("waitingFor"),
+                    "needs": job.get("needs"), "block": job.get("block"),
+                    "kind": job.get("kind"), "exec": job.get("exec"),
+                    "logPath": job.get("logPath"), "webUrl": job.get("webUrl"),
+                    "initialSessionId": job.get("initialSessionId"),
+                    "stale_s": round(stale_s, 1), "lost_candidate": lost_candidate,
+                },
+            },
         )
         if req:
             snap.artifacts = [a.target for a in req.assertions]

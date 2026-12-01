@@ -81,6 +81,8 @@ ALLOW_RULES: tuple[str, ...] = (
     "Bash(git add:*)",
     "Bash(git commit:*)",
     "Bash(git stash:*)",
+    # working-directory read-only probe (exact command only; no flags or chaining).
+    "Bash(pwd)",
     # tests: the interpreter and the two common runners, nothing else.
     "Bash(python:*)",
     "Bash(python3:*)",
@@ -98,6 +100,8 @@ ALLOW_RULES: tuple[str, ...] = (
     "PowerShell(git add:*)",
     "PowerShell(git commit:*)",
     "PowerShell(git stash:*)",
+    "PowerShell(pwd)",
+    "PowerShell(Get-Location)",
     "PowerShell(python:*)",
     "PowerShell(python3:*)",
     "PowerShell(pytest:*)",
@@ -185,6 +189,37 @@ def profile() -> dict:
 def permission_block() -> dict:
     """The ``permissions`` object to merge into a settings file."""
     return {"allow": list(ALLOW_RULES), "deny": list(DENY_RULES)}
+
+
+def _rule_matches_single_command(rule: str, tool_name: str, command: str) -> bool:
+    prefix = f"{tool_name}("
+    if not (rule.startswith(prefix) and rule.endswith(")")):
+        return False
+    inner = rule[len(prefix):-1]
+    if inner.endswith(":*"):
+        base = inner[:-2]
+        return command == base or command.startswith(base + " ")
+    return command == inner
+
+
+def is_shell_command_allowed(tool_name: str, command: str) -> bool:
+    """Deterministic check of whether ``command`` is allowed by ``ALLOW_RULES``/``DENY_RULES``.
+
+    Compound commands (``&&``, ``||``, ``;``, ``|``, newlines, command substitution)
+    are never matched by single-command permission rules and always return ``False``.
+    ``DENY_RULES`` always outrank ``ALLOW_RULES``.
+    """
+    if tool_name not in ("Bash", "PowerShell"):
+        return False
+    cmd = (command or "").strip()
+    if not cmd:
+        return False
+    for operator in ("&&", "||", ";", "|", "\n", "\r", "`", "$("):
+        if operator in cmd:
+            return False
+    if any(_rule_matches_single_command(r, tool_name, cmd) for r in DENY_RULES):
+        return False
+    return any(_rule_matches_single_command(r, tool_name, cmd) for r in ALLOW_RULES)
 
 
 # --------------------------------------------------------------------------- #
