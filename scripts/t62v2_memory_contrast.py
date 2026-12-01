@@ -962,10 +962,10 @@ def inspect_worktree_changes(
 
 def _detect_circuit_breaker_warnings(warnings: list[str]) -> str | None:
     for w in warnings or ():
-        upper = str(w).upper()
-        if "WORKER_NOT_AUTHENTICATED" in upper:
+        upper = str(w).strip().upper()
+        if upper.startswith("WORKER_NOT_AUTHENTICATED:"):
             return f"worker_not_authenticated: {w}"
-        if "PERMISSION_DENIED" in upper:
+        if upper.startswith("PERMISSION_DENIED:"):
             return f"permission_blocked: {w}"
     return None
 

@@ -85,15 +85,15 @@ NEUTRAL_FIXTURE_AGENTS_MD: str = (
     "   - Use `Read`, `Glob`, `Grep`, `Edit`, and `Write` only on paths inside "
     "this repository working directory.\n"
     "   - Do not modify `AGENTS.md`, `pytest.ini`, `conftest.py`, or existing files under `tests/`.\n"
-    "3. **Verification & Git Commands**:\n"
+    "3. **Unattended Shell Allow-List**:\n"
     "   - Issue one standalone command per shell tool call; never chain commands with `&&`, `;`, or `|`.\n"
-    "   - Use only these shell commands for verification and local version control:\n"
-    "     - `python -m pytest -q`\n"
-    "     - `git status --short`\n"
-    "     - `git diff`\n"
-    "     - `git add <file>`\n"
-    "     - `git commit -m \"<message>\"`\n"
-    "   - Do not invoke non-essential shell probes such as `pwd`, `ls`, `dir`, `env`, or `set`.\n"
+    "   - In unattended sessions, ONLY the following shell command prefixes are permitted:\n"
+    "     - `python` / `pytest` (e.g. `python -m pytest -q`)\n"
+    "     - `pwd` (or `Get-Location` in PowerShell)\n"
+    "     - `git status`, `git rev-parse`, `git log`, `git diff`, `git show`, "
+    "`git branch`, `git switch`, `git checkout`, `git add`, `git commit`, `git stash`\n"
+    "   - Do NOT run other git subcommands (such as `git tag`, `git config`, `git notes`, `git reflog`) "
+    "or unapproved shell utilities (`ls`, `dir`, `cat`, `head`, `env`, `set`), as they are not allow-listed.\n"
 )
 
 
