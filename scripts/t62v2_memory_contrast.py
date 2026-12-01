@@ -731,6 +731,7 @@ def _ensure_real_worker_server(
         fresh_port = s.getsockname()[1]
 
     cfg_dir = (base_dir / "codebuddy-worker-config").resolve()
+    serve_env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "utf-8"}
     proc = subprocess.run(
         [
             sys.executable,
@@ -744,6 +745,7 @@ def _ensure_real_worker_server(
             permissions.PROFILE_NAME,
         ],
         cwd=str(ROOT),
+        env=serve_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -754,7 +756,7 @@ def _ensure_real_worker_server(
     payload = json.loads(lines[-1]) if lines else {}
     if proc.returncode != 0 or payload.get("result") not in ("started", "already_running"):
         raise CircuitBreakerTripped(
-            f"failed to start isolated CodeBuddy server: {payload}",
+            f"failed to start isolated CodeBuddy server: {payload} | stderr={proc.stderr!r}",
             {"stdout": proc.stdout, "stderr": proc.stderr},
         )
     settings_file = permissions.settings_path(cfg_dir)
@@ -775,9 +777,11 @@ def _stop_owned_worker_server(port: int | None) -> None:
     if port is None:
         return
     try:
+        serve_env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "utf-8"}
         subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "serve_ctl.py"), "stop", "--port", str(port)],
             cwd=str(ROOT),
+            env=serve_env,
             capture_output=True,
             text=True,
             timeout=30,
