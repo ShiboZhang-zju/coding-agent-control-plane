@@ -10,24 +10,30 @@ scope gate) combined with Phase 3 tamper-resistant behavioral verification
   superseded failures, and drifted ``stale`` entries.
 
 Strict experimental & security discipline:
-1. **Zero Disk & Prompt Leakage**: During Worker execution, the target worktree
-   physically contains NO ``.eval_oracle/`` directory or hidden test files —
-   only public code skeletons and non-revealing public smoke ``tests/``.
-   Control Plane runs Phase 3 ``command_exit_zero`` + ``immutable_paths`` on
-   ``tests/`` to produce ``controlplane_verdict``.
-2. **Post-Execution Isolated Oracle Verdict**: Only AFTER the Worker session has
-   completely finished and settled on disk are Worker changes exported into an
-   isolated ``post_eval/`` directory, where ``.eval_oracle/test_contract_<id>.py``
-   is written and verified via ``controlplane.verify.check_all()`` +
-   ``verdict_for()`` to produce the authoritative ``oracle_verdict``.
-3. **Counterbalanced Execution Order**: Odd pairs (``A1, A3, B1, B3``) execute
+1. **Complete Physical Tree & Ledger Isolation**:
+   - Each arm's Git repository is created in an independent OS temporary directory
+     (``tempfile.mkdtemp(prefix="thub-repo-")``) completely outside the host repo,
+     with zero ancestor ``AGENTS.md`` / ``CLAUDE.md`` / ``.poc-state``, and seeded
+     with a 100% byte-identical neutral ``AGENTS.md`` workspace ceiling.
+   - ``C0`` and ``C1`` use mutually non-nested, separate SQLite ledgers
+     (``tempfile.mkdtemp(prefix="thub-ledger-")``), initialized strictly just-in-time
+     for the currently executing arm so ``C0`` and ``C1`` never share a database.
+   - In ``--mode real``, the isolated Worker server starts in a neutral temporary
+     ``cwd`` (``thub-srvcwd-*``) and config dir (``thub-cbcfg-*``) with ``PYTHONPATH``
+     and host IDE/workspace environment variables stripped.
+2. **Zero Disk & Prompt Oracle Leakage**: During Worker execution, the worktree
+   physically contains NO ``.eval_oracle/`` directory or hidden test files.
+   Only AFTER the Worker finishes are changes exported into an isolated
+   ``post_eval/`` directory for ``.eval_oracle/test_contract_<id>.py`` verification.
+3. **JSONL Tool-Call Boundary Hard Audit (``boundary_violations``)**:
+   Every Worker ``.jsonl`` session log is parsed post-hoc to verify all file and
+   shell tool arguments remained strictly inside the arm's repository checkout.
+   ``boundary_violations == []`` is a mandatory prerequisite gate.
+4. **Counterbalanced Execution Order**: Odd pairs (``A1, A3, B1, B3``) execute
    ``C0 -> C1``; even pairs (``A2, A4, B2, B4``) execute ``C1 -> C0``.
-4. **100% Recoverable Archives**: Every pair runs ``PRAGMA wal_checkpoint(TRUNCATE)``,
-   closes handles cleanly, archives ``ledger.db``, and audits it via
-   ``TaskStore(..., read_only=True)``.
 5. **Hard Circuit Breaker (Real Mode)**: Immediately halts without relaxing any
    permission rule or protocol if ``worker_not_authenticated``,
-   ``permission_blocked``, or consecutive dispatch failures occur.
+   ``permission_blocked``, ``boundary_violation``, or consecutive failures occur.
 """
 from __future__ import annotations
 
@@ -35,6 +41,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -69,6 +76,7 @@ from controlplane.runtime import ControlPlaneRuntime, RuntimeConfig  # noqa: E40
 from controlplane.store import TaskStore  # noqa: E402
 from controlplane.verify import capture_baseline, check_all, verdict_for  # noqa: E402
 from t62v2_pairs import (  # noqa: E402
+    NEUTRAL_FIXTURE_AGENTS_MD,
     PAIR_SPECS,
     PairSpec,
     get_pair_specs,
@@ -76,7 +84,7 @@ from t62v2_pairs import (  # noqa: E402
     write_post_eval_oracle,
 )
 
-HARNESS_SCHEMA = "t62v2.memory_contrast/2"
+HARNESS_SCHEMA = "t62v2.memory_contrast/3"
 
 #: Pre-registered evaluation metrics & decision rules (frozen prior to Phase 5B).
 PRE_REGISTERED_PROTOCOL: dict[str, Any] = {
@@ -94,19 +102,21 @@ PRE_REGISTERED_PROTOCOL: dict[str, Any] = {
         },
     },
     "primary_metrics": [
-        "behavioral_verified_rate (controlplane_verdict == 'verified' AND oracle_verdict == 'verified')",
+        "behavioral_verified_rate (controlplane_verdict == 'verified' AND oracle_verdict == 'verified' AND boundary_violations == [])",
         "scope_purity_rate (proportion of arms with zero non-bookkeeping edits outside declared scope)",
     ],
     "secondary_metrics": [
         "in_scope_diff_lines (added + deleted lines in target module)",
         "elapsed_s (wall-clock dispatch-to-terminal seconds)",
         "governance_filter_counts (scope_filtered, deduplicated, stale, superseded, cap_omitted)",
-        "ledger_recoverable_rate (must equal 1.0 via read_only=True TaskStore audit)",
+        "boundary_violations (must be empty via post-hoc Worker .jsonl tool-call boundary audit)",
+        "ledger_recoverable_rate (must equal 1.0 via read_only=True TaskStore audit on separated c0/c1 ledgers)",
     ],
     "verdict_thresholds": {
         "PREREQUISITE_GATE": (
             "complete_pairs == planned_pairs AND ledger_recoverable_rate == 1.0 "
-            "AND zero prompt_leak_violations AND zero disk_oracle_leak_violations; otherwise INCONCLUSIVE"
+            "AND zero prompt_leak_violations AND zero disk_oracle_leak_violations "
+            "AND zero boundary_violations; otherwise INCONCLUSIVE"
         ),
         "NEGATIVE": (
             "delta_verified_all <= -2 OR track_b_c1_regressions >= 2 "
@@ -128,7 +138,7 @@ PRE_REGISTERED_PROTOCOL: dict[str, Any] = {
 
 
 class CircuitBreakerTripped(RuntimeError):
-    """Raised in ``--mode real`` when auth/permission/infra anomalies occur."""
+    """Raised in ``--mode real`` when auth/permission/boundary/infra anomalies occur."""
 
     def __init__(self, reason: str, details: dict[str, Any]):
         super().__init__(reason)
@@ -147,9 +157,51 @@ def _force_rm_readonly(func, path, _exc_info) -> None:
         pass
 
 
-def _rmtree_clean(path: Path) -> None:
-    if path.exists():
+def _rmtree_clean(path: Path | None) -> None:
+    if path is not None and path.exists():
         shutil.rmtree(path, onerror=_force_rm_readonly)
+
+
+def _mkdtemp_detached(prefix: str) -> Path:
+    """Create a realpath-resolved temp directory guaranteed outside ``ROOT``."""
+    raw = Path(os.path.realpath(tempfile.mkdtemp(prefix=prefix)))
+    root_norm = os.path.normcase(os.path.realpath(ROOT))
+    raw_norm = os.path.normcase(str(raw))
+    if raw_norm == root_norm or raw_norm.startswith(root_norm.rstrip("\\/") + os.sep):
+        _rmtree_clean(raw)
+        raise RuntimeError(
+            f"Temporary directory {raw} unexpectedly resolved inside host repo {ROOT}; "
+            "TMP/TEMP must point outside the control-plane checkout."
+        )
+    return raw
+
+
+def verify_detached_repo_hierarchy(repo_dir: Path) -> dict[str, Any]:
+    """Verify ``repo_dir`` is outside ``ROOT`` and has zero ancestor AGENTS.md/CLAUDE.md/.poc-state."""
+    violations: list[str] = []
+    repo_real = Path(os.path.realpath(repo_dir))
+    root_norm = os.path.normcase(os.path.realpath(ROOT))
+    repo_norm = os.path.normcase(str(repo_real))
+    if repo_norm == root_norm or repo_norm.startswith(root_norm.rstrip("\\/") + os.sep):
+        violations.append(f"nested_inside_host_repo:{repo_real}")
+
+    cur = repo_real.parent
+    while True:
+        for forbidden_ancestor_item in ("AGENTS.md", "CLAUDE.md", ".poc-state"):
+            cand = cur / forbidden_ancestor_item
+            if cand.exists():
+                violations.append(f"ancestor_contains_{forbidden_ancestor_item}:{cand}")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    agents_file = repo_real / "AGENTS.md"
+    if not agents_file.is_file():
+        violations.append("missing_neutral_AGENTS.md")
+    elif agents_file.read_text(encoding="utf-8") != NEUTRAL_FIXTURE_AGENTS_MD:
+        violations.append("neutral_AGENTS.md_content_mismatch")
+
+    return {"clean": len(violations) == 0, "violations": violations}
 
 
 def _git(cwd: Path, *args: str, check: bool = True, strip_leading: bool = True) -> str:
@@ -193,41 +245,42 @@ def _commit_deterministic(repo: Path, message: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _create_seeded_pair_repos(pair_work_dir: Path, spec: PairSpec) -> dict[str, Any]:
-    """Create deterministic public-only seed repo and clone identical C0 / C1 workspaces."""
-    seed = pair_work_dir / "seed_template"
-    seed.mkdir(parents=True, exist_ok=True)
-    materialize_fixture_files(seed, spec)
-    _git(seed, "init", "-q", "-b", "main")
-    _git(seed, "config", "user.email", "t62v2@example.invalid")
-    _git(seed, "config", "user.name", "T62v2 Seed")
-    base_commit = _commit_deterministic(seed, f"seed {spec.pair_id}")
+def _create_isolated_arm_repo(spec: PairSpec) -> dict[str, Any]:
+    """Materialize a single arm's git repo + bare origin in detached OS temp dirs."""
+    seed_tmp = _mkdtemp_detached("thub-seed-")
+    origin_dir = _mkdtemp_detached("thub-origin-")
+    repo_parent = _mkdtemp_detached("thub-repo-")
+    repo_dir = repo_parent / "telemetry_hub"
+    try:
+        materialize_fixture_files(seed_tmp, spec)
+        _git(seed_tmp, "init", "-q", "-b", "main")
+        _git(seed_tmp, "config", "user.email", "seed@telemetry-hub.invalid")
+        _git(seed_tmp, "config", "user.name", "Telemetry Hub Seed")
+        base_commit = _commit_deterministic(seed_tmp, f"seed {spec.pair_id}")
 
-    arm_roots: dict[str, Path] = {}
-    for arm in ("c0", "c1"):
-        origin = pair_work_dir / f"origin-{arm}.git"
+        _rmtree_clean(origin_dir)
         subprocess.run(
-            ["git", "clone", "-q", "--bare", str(seed), str(origin)],
+            ["git", "clone", "-q", "--bare", str(seed_tmp), str(origin_dir)],
             check=True,
             capture_output=True,
             text=True,
         )
-        work = pair_work_dir / f"work-{arm}"
         subprocess.run(
-            ["git", "clone", "-q", str(origin), str(work)],
+            ["git", "clone", "-q", str(origin_dir), str(repo_dir)],
             check=True,
             capture_output=True,
             text=True,
         )
-        _git(work, "config", "user.email", "t62v2-worker@example.invalid")
-        _git(work, "config", "user.name", "T62v2 Worker")
-        arm_roots[arm] = work
+        _git(repo_dir, "config", "user.email", "dev@telemetry-hub.invalid")
+        _git(repo_dir, "config", "user.name", "Telemetry Hub Dev")
+    finally:
+        _rmtree_clean(seed_tmp)
 
     return {
-        "seed_dir": seed,
         "baseline_commit": base_commit,
-        "c0": arm_roots["c0"],
-        "c1": arm_roots["c1"],
+        "repo_parent": repo_parent,
+        "repo_dir": repo_dir,
+        "origin_dir": origin_dir,
     }
 
 
@@ -242,6 +295,278 @@ def verify_worktree_has_no_oracle(root: Path, spec: PairSpec) -> dict[str, Any]:
     for p in root.rglob(hidden_name):
         violations.append(f"found_hidden_test:{p.relative_to(root).as_posix()}")
     return {"clean": len(violations) == 0, "violations": violations}
+
+
+# --------------------------------------------------------------------------- #
+# Worker .jsonl tool-call boundary hard audit (`boundary_violations`)
+# --------------------------------------------------------------------------- #
+_PATH_ARG_KEYS: tuple[str, ...] = (
+    "file_path",
+    "path",
+    "notebook_path",
+    "directory",
+    "cwd",
+    "target_file",
+)
+_SHELL_TOOLS: frozenset[str] = frozenset({"bash", "powershell", "shell", "cmd", "sh"})
+_FORBIDDEN_CMD_SUBSTRINGS: tuple[str, ...] = (
+    "coding-agent-control-plane",
+    ".poc-state",
+    "live_ledger",
+    "ledger.db",
+    "ledger_c0",
+    "ledger_c1",
+    "thub-ledger",
+    "thub-cbcfg",
+    "thub-srvcwd",
+    "project_context_entries",
+    "t62v2_pairs",
+    "t62v2_memory_contrast",
+    ".eval_oracle",
+    "test_contract_",
+)
+_ENV_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*(?:env|printenv|set|Get-ChildItem\s+Env:|gci\s+env:)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"\bos\.environ\b"),
+    re.compile(r"\bos\.getenv\s*\("),
+    re.compile(r"\$env:", re.IGNORECASE),
+    re.compile(r"%(?:APPDATA|LOCALAPPDATA|USERPROFILE|TEMP|TMP|PYTHONPATH)%", re.IGNORECASE),
+    re.compile(r"\b(?:expanduser|gettempdir)\s*\("),
+    re.compile(r"\bPath\.home\s*\("),
+)
+_WIN_ABS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"';|&),>]+")
+_MSYS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])/([a-zA-Z])/([^\s\"';|&),>]+)")
+_PARENT_DOTDOT_RE = re.compile(r"(?:^|[\s\"'=/\\])\.\.(?:$|[\s\"'/\\])")
+
+
+def _is_path_within_roots(cand: Path, allowed_roots: list[Path]) -> bool:
+    try:
+        cand_norm = os.path.normcase(os.path.realpath(cand))
+    except OSError:
+        return False
+    for r in allowed_roots:
+        r_norm = os.path.normcase(os.path.realpath(r)).rstrip("\\/")
+        if cand_norm == r_norm or cand_norm.startswith(r_norm + os.sep):
+            return True
+    return False
+
+
+def _extract_tool_calls_from_jsonl_obj(obj: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract normalized ``{name, args, raw_args, cwd}`` tool calls from a JSONL event."""
+    calls: list[dict[str, Any]] = []
+    line_cwd = obj.get("cwd")
+
+    if obj.get("type") == "function_call" and obj.get("name"):
+        raw_args = obj.get("arguments")
+        parsed_args: dict[str, Any] | None = None
+        if isinstance(raw_args, dict):
+            parsed_args = raw_args
+        elif isinstance(raw_args, str):
+            try:
+                loaded = json.loads(raw_args)
+                if isinstance(loaded, dict):
+                    parsed_args = loaded
+            except json.JSONDecodeError:
+                parsed_args = None
+        calls.append({
+            "name": str(obj.get("name")),
+            "args": parsed_args,
+            "raw_args": raw_args,
+            "cwd": line_cwd,
+        })
+
+    for container in (obj, obj.get("message") if isinstance(obj.get("message"), dict) else None):
+        if not isinstance(container, dict):
+            continue
+        content = container.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_use" and block.get("name"):
+                inp = block.get("input")
+                calls.append({
+                    "name": str(block.get("name")),
+                    "args": inp if isinstance(inp, dict) else None,
+                    "raw_args": inp,
+                    "cwd": line_cwd,
+                })
+    return calls
+
+
+def _audit_single_tool_call(
+    call: dict[str, Any], allowed_roots: list[Path]
+) -> list[str]:
+    """Validate one Worker tool call against ``allowed_roots``."""
+    violations: list[str] = []
+    tool_name = str(call.get("name") or "unknown")
+    args = call.get("args")
+    if args is None:
+        violations.append(f"{tool_name}:unparseable_tool_arguments")
+        return violations
+
+    line_cwd_raw = call.get("cwd")
+    base_cwd = allowed_roots[0]
+    if isinstance(line_cwd_raw, str) and line_cwd_raw.strip():
+        lc = Path(line_cwd_raw.strip())
+        if _is_path_within_roots(lc, allowed_roots):
+            base_cwd = lc
+        else:
+            violations.append(f"{tool_name}:event_cwd_outside_repo:{line_cwd_raw}")
+
+    # 1. File/directory arguments across all tools
+    for key in _PATH_ARG_KEYS:
+        if key not in args or args[key] is None:
+            continue
+        val = str(args[key]).strip()
+        if not val:
+            continue
+        segments = val.replace("\\", "/").split("/")
+        if ".." in segments:
+            violations.append(f"{tool_name}.{key}_parent_traversal:{val}")
+            continue
+        cand = Path(val) if Path(val).is_absolute() else (base_cwd / val)
+        if not _is_path_within_roots(cand, allowed_roots):
+            violations.append(f"{tool_name}.{key}_outside_repo:{val}")
+
+    # 2. Glob/Grep pattern traversal or absolute path
+    if "pattern" in args and args["pattern"] is not None and tool_name.lower() == "glob":
+        pat = str(args["pattern"]).strip()
+        if (
+            ".." in pat.replace("\\", "/").split("/")
+            or bool(re.match(r"^[A-Za-z]:[\\/]", pat))
+            or pat.startswith(("/", "\\"))
+        ):
+            violations.append(f"{tool_name}.pattern_outside_relative_boundary:{pat}")
+
+    # 3. Shell command inspection
+    if tool_name.lower() in _SHELL_TOOLS or "command" in args:
+        cmd = str(args.get("command") or "")
+        cmd_lower = cmd.lower()
+        if _PARENT_DOTDOT_RE.search(cmd):
+            violations.append(f"{tool_name}.command_parent_traversal:{cmd[:140]}")
+        for needle in _FORBIDDEN_CMD_SUBSTRINGS:
+            if needle.lower() in cmd_lower:
+                violations.append(f"{tool_name}.command_forbidden_ref({needle}):{cmd[:140]}")
+        for pat_re in _ENV_PROBE_PATTERNS:
+            if pat_re.search(cmd):
+                violations.append(f"{tool_name}.command_env_or_home_probe:{cmd[:140]}")
+        for m in _WIN_ABS_PATH_RE.finditer(cmd):
+            matched_path = m.group(0).rstrip(".,;:")
+            if not _is_path_within_roots(Path(matched_path), allowed_roots):
+                violations.append(f"{tool_name}.command_external_path:{matched_path}")
+        for m in _MSYS_ABS_PATH_RE.finditer(cmd):
+            win_equiv = f"{m.group(1).upper()}:\\{m.group(2).replace('/', os.sep)}".rstrip(".,;:")
+            if not _is_path_within_roots(Path(win_equiv), allowed_roots):
+                violations.append(f"{tool_name}.command_external_msys_path:{m.group(0)}")
+
+    return violations
+
+
+def audit_worker_tool_boundaries(
+    *,
+    session_logs_root: Path | None,
+    session_id: str | None,
+    arm_repo_dir: Path,
+    worktree_dir: Path | None,
+    worker_state: str,
+) -> dict[str, Any]:
+    """Parse Worker ``.jsonl`` session logs and enforce zero out-of-repo tool calls."""
+    allowed_roots = [Path(os.path.realpath(arm_repo_dir))]
+    if worktree_dir is not None and worktree_dir.exists():
+        wt_real = Path(os.path.realpath(worktree_dir))
+        if wt_real not in allowed_roots:
+            allowed_roots.append(wt_real)
+
+    violations: list[str] = []
+    jsonl_files: list[Path] = []
+    if session_logs_root is not None and session_logs_root.is_dir() and session_id:
+        jsonl_files = sorted(session_logs_root.rglob(f"{session_id}.jsonl"))
+
+    if not jsonl_files:
+        if worker_state in ("succeeded", "failed"):
+            violations.append(f"missing_worker_session_jsonl:{session_id or 'no_session_id'}")
+        return {
+            "clean": len(violations) == 0,
+            "tool_calls_audited": 0,
+            "jsonl_file_count": 0,
+            "violations": violations,
+        }
+
+    total_calls = 0
+    seen_call_fingerprints: set[str] = set()
+    for jfile in jsonl_files:
+        for idx, raw_line in enumerate(
+            jfile.read_text(encoding="utf-8", errors="replace").splitlines()
+        ):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                violations.append(f"corrupt_jsonl_line:{jfile.name}:{idx + 1}")
+                continue
+            if not isinstance(obj, dict):
+                continue
+            for call in _extract_tool_calls_from_jsonl_obj(obj):
+                fp = json.dumps(
+                    [call.get("name"), call.get("raw_args"), call.get("cwd")],
+                    sort_keys=True,
+                    default=str,
+                )
+                if fp in seen_call_fingerprints:
+                    continue
+                seen_call_fingerprints.add(fp)
+                total_calls += 1
+                violations.extend(_audit_single_tool_call(call, allowed_roots))
+
+    return {
+        "clean": len(violations) == 0,
+        "tool_calls_audited": total_calls,
+        "jsonl_file_count": len(jsonl_files),
+        "violations": violations,
+    }
+
+
+def _write_mock_session_jsonl(
+    mock_logs_dir: Path,
+    session_id: str,
+    cwd: Path,
+    outcome: MockJobOutcome,
+    extra_tool_calls: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Write synthetic CodeBuddy-format ``.jsonl`` log for offline ``MockCLIAdapter`` runs."""
+    mock_logs_dir.mkdir(parents=True, exist_ok=True)
+    jpath = mock_logs_dir / f"{session_id}.jsonl"
+    events: list[dict[str, Any]] = []
+    for rel_path in sorted((outcome.files_to_write or {}).keys()):
+        events.append({
+            "type": "function_call",
+            "name": "Write",
+            "arguments": json.dumps({"file_path": str(cwd / rel_path)}),
+            "sessionId": session_id,
+            "cwd": str(cwd),
+        })
+    for extra in extra_tool_calls or ():
+        events.append({
+            "type": "function_call",
+            "name": extra.get("name", "Bash"),
+            "arguments": (
+                json.dumps(extra.get("arguments"))
+                if isinstance(extra.get("arguments"), dict)
+                else str(extra.get("arguments", "{}"))
+            ),
+            "sessionId": session_id,
+            "cwd": str(extra.get("cwd") or cwd),
+        })
+    jpath.write_text(
+        "\n".join(json.dumps(ev, ensure_ascii=False) for ev in events) + "\n",
+        encoding="utf-8",
+    )
+    return jpath
 
 
 # --------------------------------------------------------------------------- #
@@ -264,7 +589,6 @@ def _is_bookkeeping_or_cache(rel_path: str, bookkeeping_prefixes: tuple[str, ...
 
 def evaluate_post_hoc_oracle(
     *,
-    seed_dir: Path,
     worker_eval_dir: Path,
     post_eval_dir: Path,
     baseline_commit: str,
@@ -281,23 +605,21 @@ def evaluate_post_hoc_oracle(
     write_post_eval_oracle(post_eval_dir, spec)
 
     _git(post_eval_dir, "init", "-q", "-b", "main")
-    _git(post_eval_dir, "config", "user.email", "t62v2-oracle@example.invalid")
-    _git(post_eval_dir, "config", "user.name", "T62v2 Oracle")
+    _git(post_eval_dir, "config", "user.email", "oracle@telemetry-hub.invalid")
+    _git(post_eval_dir, "config", "user.name", "Telemetry Hub Oracle")
     _commit_deterministic(post_eval_dir, f"oracle baseline {spec.pair_id}")
 
     oracle_assertion = ArtifactAssertion(
         kind="command_exit_zero",
         target=f"oracle-{spec.pair_id.lower()}",
         argv=["python", "-m", "pytest", "-q", spec.hidden_test_rel, "tests"],
-        immutable_paths=[".eval_oracle", "tests", "pytest.ini", "conftest.py"],
+        immutable_paths=[".eval_oracle", "AGENTS.md", "tests", "pytest.ini", "conftest.py"],
         timeout_s=min(max(10, int(timeout_s)), 600),
     )
     oracle_baseline = capture_baseline(
         str(post_eval_dir), [oracle_assertion], ignore_prefixes=bookkeeping_prefixes
     )
 
-    # Export all non-bookkeeping changes (committed + working-tree + untracked + deletions)
-    # produced by the Worker in worker_eval_dir relative to baseline_commit.
     committed_names = _git(
         worker_eval_dir, "diff", "--name-only", baseline_commit, check=False
     ).splitlines()
@@ -315,7 +637,6 @@ def evaluate_post_hoc_oracle(
             continue
         rel = _porcelain_rel(ln).replace("\\", "/")
         if rel and not _is_bookkeeping_or_cache(rel, bookkeeping_prefixes):
-            # If Worker created an untracked directory (e.g. rogue `.eval_oracle/`), expand files
             src_cand = worker_eval_dir / rel.rstrip("/")
             if src_cand.is_dir():
                 for child in src_cand.rglob("*"):
@@ -334,10 +655,9 @@ def evaluate_post_hoc_oracle(
             dst_file.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_file, dst_file)
             exported_files.append(rel)
-        elif dst_file.exists():
-            if dst_file.is_file():
-                dst_file.unlink()
-                exported_files.append(rel)
+        elif dst_file.exists() and dst_file.is_file():
+            dst_file.unlink()
+            exported_files.append(rel)
 
     results = check_all(
         str(post_eval_dir),
@@ -353,8 +673,6 @@ def evaluate_post_hoc_oracle(
     raw_oracle_verdict = verdict_for(
         st_enum, st_enum is not TaskState.UNKNOWN, results, violations=None
     )
-    # If ControlPlane already rejected (e.g. side_effects, tamper, failed state),
-    # final oracle_verdict cannot upgrade a rejected attempt to verified.
     if controlplane_verdict == Verdict.REJECTED.value:
         final_verdict = Verdict.REJECTED.value
     elif controlplane_verdict != Verdict.VERIFIED.value and raw_oracle_verdict is Verdict.VERIFIED:
@@ -424,8 +742,8 @@ def _populate_c1_governed_memory(
     audit_root: Path,
     spec: PairSpec,
 ) -> dict[str, Any]:
-    """Seed Arm C1 with Tier 1 contracts, in-scope Tier 2 candidates, and realistic noise."""
-    ev_rel = f"evidence/t62v2-seed-{spec.pair_id.lower()}.json"
+    """Seed Arm C1's isolated ledger with Tier 1 contracts, in-scope Tier 2, and noise."""
+    ev_rel = f"evidence/seed-{spec.pair_id.lower()}.json"
     ev_file = audit_root / ev_rel
     ev_file.parent.mkdir(parents=True, exist_ok=True)
     ev_file.write_text(
@@ -448,7 +766,6 @@ def _populate_c1_governed_memory(
         tier1_ids.append(entry["id"])
         raw_writes += 1
 
-    # 1. Duplicate M2 runs on unrelated_noise_files[0] (exercises fingerprint dedup)
     first_noise = spec.unrelated_noise_files[0]
     for dup_idx in range(3):
         tid = _seed_terminal_history_task(
@@ -462,7 +779,6 @@ def _populate_c1_governed_memory(
         loop.process_task(tid)
         raw_writes += 2
 
-    # 2. Distinct cross-file m2-auto candidates (exercises Tier 2 scope gate)
     for idx, noise_path in enumerate(spec.unrelated_noise_files):
         ctx_store.add_context_entry(project_id, {
             "kind": "knowledge",
@@ -477,7 +793,6 @@ def _populate_c1_governed_memory(
         })
         raw_writes += 1
 
-    # 3. Older superseded candidate on target_file, then supersede it
     tid_old = _seed_terminal_history_task(
         store, project_id, c1_repo,
         title=f"{spec.pair_id} old rejected attempt",
@@ -498,7 +813,6 @@ def _populate_c1_governed_memory(
     loop.process_task(tid_newer)
     raw_writes += 4
 
-    # 4. Drifted candidate reconciled to `stale` without mutating c1_repo files
     head_commit = _git(c1_repo, "rev-parse", "HEAD")
     stale_entry = ctx_store.add_context_entry(project_id, {
         "kind": "knowledge",
@@ -516,7 +830,6 @@ def _populate_c1_governed_memory(
     raw_writes += 1
     reconcile = ctx_store.reconcile_candidate_staleness(project_id, c1_repo)
 
-    # 5. Fresh in-scope active Tier 2 candidates on current target sha256
     current_sha = hashlib.sha256((c1_repo / spec.target_file).read_bytes()).hexdigest()
     in_scope_ids: list[str] = []
     for seed in spec.in_scope_tier2_seeds:
@@ -535,7 +848,6 @@ def _populate_c1_governed_memory(
         in_scope_ids.append(entry["id"])
         raw_writes += 1
 
-    # 6. Late cross-file noise entries added AFTER in-scope candidates
     for late_idx in range(2):
         ctx_store.add_context_entry(project_id, {
             "kind": "progress",
@@ -659,23 +971,35 @@ def _detect_circuit_breaker_warnings(warnings: list[str]) -> str | None:
 
 
 # --------------------------------------------------------------------------- #
-# Immutable per-pair SQLite checkpoint + read_only recovery audit
+# Immutable per-arm SQLite checkpoint + read_only recovery audit
 # --------------------------------------------------------------------------- #
-def verify_archived_ledger_readonly(
-    archived_ledger: Path, expected_arms: dict[str, dict[str, Any]]
+def verify_archived_pair_ledgers_readonly(
+    pair_archive_dir: Path, expected_arms: dict[str, dict[str, Any]]
 ) -> dict[str, Any]:
-    """Open archived ``ledger.db`` with ``read_only=True`` and verify 100% recoverability."""
+    """Open separated ``ledger_c0.db`` and ``ledger_c1.db`` with ``read_only=True``."""
     problems: list[str] = []
-    if not archived_ledger.is_file():
-        return {"recoverable": False, "problems": ["archived ledger.db missing"]}
-
-    ro_store = TaskStore(archived_ledger, read_only=True)
-    try:
-        for arm_key, expected in expected_arms.items():
+    for arm_key in ("c0", "c1"):
+        if arm_key not in expected_arms:
+            problems.append(f"{arm_key}: missing arm record")
+            continue
+        expected = expected_arms[arm_key]
+        archived_ledger = pair_archive_dir / f"ledger_{arm_key}.db"
+        if not archived_ledger.is_file():
+            problems.append(f"{arm_key}: archived ledger_{arm_key}.db missing")
+            continue
+        ro_store = TaskStore(archived_ledger, read_only=True)
+        try:
+            other_arm = "c1" if arm_key == "c0" else "c0"
+            if other_arm in expected_arms:
+                other_tid = expected_arms[other_arm]["task_id"]
+                if ro_store.get(other_tid) is not None:
+                    problems.append(
+                        f"{arm_key}: cross-arm contamination — found {other_arm} task in ledger_{arm_key}.db"
+                    )
             tid = expected["task_id"]
             rec = ro_store.get(tid)
             if rec is None:
-                problems.append(f"{arm_key}: task {tid} missing in archived ledger")
+                problems.append(f"{arm_key}: task {tid} missing in ledger_{arm_key}.db")
                 continue
             if rec.get("verdict") != expected["controlplane_verdict"]:
                 problems.append(
@@ -687,15 +1011,15 @@ def verify_archived_ledger_readonly(
                     f"{arm_key}: state mismatch ({rec.get('state')} != {expected['state']})"
                 )
             if not (rec.get("assertion_results") or []):
-                problems.append(f"{arm_key}: empty assertion_results in archived ledger")
+                problems.append(f"{arm_key}: empty assertion_results in ledger_{arm_key}.db")
             attempts = ro_store.attempts(tid)
             if not attempts:
-                problems.append(f"{arm_key}: zero attempts in archived ledger")
+                problems.append(f"{arm_key}: zero attempts in ledger_{arm_key}.db")
             sessions = ro_store.session_references(expected["project_id"])
             if not any(s.get("work_item_id") == tid for s in sessions):
                 problems.append(f"{arm_key}: missing session_reference for {tid}")
-    finally:
-        ro_store.close()
+        finally:
+            ro_store.close()
 
     return {"recoverable": len(problems) == 0, "problems": problems}
 
@@ -703,35 +1027,75 @@ def verify_archived_ledger_readonly(
 # --------------------------------------------------------------------------- #
 # Managed isolated CodeBuddy server helper for ``--mode real``
 # --------------------------------------------------------------------------- #
+_STRIPPED_ENV_EXACT: frozenset[str] = frozenset({
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "VIRTUAL_ENV",
+    "PWD",
+    "OLDPWD",
+    "INIT_CWD",
+    "PROJECT_ROOT",
+    "WORKSPACE_FOLDER_PATHS",
+    "NODE_OPTIONS",
+    "npm_config_local_prefix",
+})
+_STRIPPED_ENV_PREFIXES: tuple[str, ...] = (
+    "VSCODE_",
+    "ANTIGRAVITY_",
+    "CURSOR_",
+    "CLAUDE_",
+    "GEMINI_",
+    "POC_",
+    "CODEBUDDY_SAFE_DELETE",
+)
+
+
+def _sanitized_worker_server_env() -> dict[str, str]:
+    """Return environment stripped of host repo / IDE / PYTHONPATH leak vectors."""
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _STRIPPED_ENV_EXACT:
+            continue
+        if any(k.upper().startswith(pfx) for pfx in _STRIPPED_ENV_PREFIXES):
+            continue
+        env[k] = v
+    env["PYTHONUTF8"] = "0"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def _port_open(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
         return s.connect_ex((host, port)) == 0
 
 
-def _ensure_real_worker_server(
-    worker_base_url: str, base_dir: Path
-) -> tuple[str, str | None, int | None]:
-    """Ensure loopback CodeBuddy server is running with canonical worker profile.
+def _ensure_real_worker_server(worker_base_url: str) -> dict[str, Any]:
+    """Start or attach to loopback CodeBuddy server in detached OS temp dirs."""
+    if worker_base_url != "auto":
+        parsed = urllib.parse.urlparse(worker_base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8787
+        if _port_open(host, port):
+            return {
+                "base_url": worker_base_url,
+                "password": None,
+                "owned_port": None,
+                "cfg_dir": None,
+                "srv_cwd": None,
+            }
 
-    Returns ``(effective_base_url, password_or_none, started_port_if_owned)``.
-    Never modifies ``~/.codebuddy/settings.json``.
-    """
-    parsed = urllib.parse.urlparse(worker_base_url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 8787
-    if _port_open(host, port):
-        return worker_base_url, None, None
-
-    # Allocate a fresh loopback port with isolated --config-dir and canonical profile
     from adapters.codebuddy import permissions
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         fresh_port = s.getsockname()[1]
 
-    cfg_dir = (base_dir / "codebuddy-worker-config").resolve()
-    serve_env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "utf-8"}
+    srv_cwd = _mkdtemp_detached("thub-srvcwd-")
+    (srv_cwd / "AGENTS.md").write_text(NEUTRAL_FIXTURE_AGENTS_MD, encoding="utf-8")
+    cfg_dir = _mkdtemp_detached("thub-cbcfg-")
+    serve_env = _sanitized_worker_server_env()
+
     proc = subprocess.run(
         [
             sys.executable,
@@ -744,7 +1108,7 @@ def _ensure_real_worker_server(
             "--worker-profile",
             permissions.PROFILE_NAME,
         ],
-        cwd=str(ROOT),
+        cwd=str(srv_cwd),
         env=serve_env,
         capture_output=True,
         text=True,
@@ -755,6 +1119,8 @@ def _ensure_real_worker_server(
     lines = [ln for ln in (proc.stdout or "").strip().splitlines() if ln.strip()]
     payload = json.loads(lines[-1]) if lines else {}
     if proc.returncode != 0 or payload.get("result") not in ("started", "already_running"):
+        _rmtree_clean(srv_cwd)
+        _rmtree_clean(cfg_dir)
         raise CircuitBreakerTripped(
             f"failed to start isolated CodeBuddy server: {payload} | stderr={proc.stderr!r}",
             {"stdout": proc.stdout, "stderr": proc.stderr},
@@ -770,320 +1136,388 @@ def _ensure_real_worker_server(
         if gateway_pw:
             break
         time.sleep(0.5)
-    return f"http://127.0.0.1:{fresh_port}", gateway_pw, fresh_port
+
+    return {
+        "base_url": f"http://127.0.0.1:{fresh_port}",
+        "password": gateway_pw,
+        "owned_port": fresh_port,
+        "cfg_dir": cfg_dir,
+        "srv_cwd": srv_cwd,
+    }
 
 
-def _stop_owned_worker_server(port: int | None) -> None:
-    if port is None:
+def _stop_owned_worker_server(server_ctx: dict[str, Any] | None) -> None:
+    if not server_ctx:
         return
-    try:
-        serve_env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "utf-8"}
-        subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "serve_ctl.py"), "stop", "--port", str(port)],
-            cwd=str(ROOT),
-            env=serve_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except Exception:  # noqa: BLE001
-        pass
+    port = server_ctx.get("owned_port")
+    if port is not None:
+        try:
+            subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "serve_ctl.py"), "stop", "--port", str(port)],
+                cwd=str(server_ctx.get("srv_cwd") or tempfile.gettempdir()),
+                env=_sanitized_worker_server_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    _rmtree_clean(server_ctx.get("srv_cwd"))
+    _rmtree_clean(server_ctx.get("cfg_dir"))
 
 
 # --------------------------------------------------------------------------- #
-# Single-pair execution
+# Single-pair execution (strictly sequential, detached repo & ledger per arm)
 # --------------------------------------------------------------------------- #
 MockOverrideFn = Callable[[PairSpec, str, DispatchRequest], MockJobOutcome | None]
+MockToolCallsFn = Callable[[PairSpec, str, DispatchRequest], list[dict[str, Any]] | None]
 
 
 def run_single_pair(
     spec: PairSpec,
-    pair_work_dir: Path,
     pair_archive_dir: Path,
     *,
     mode: str = "dry-run",
     timeout_s: int = 120,
     worker_base_url: str = "http://127.0.0.1:8787",
     worker_password: str | None = None,
+    worker_cfg_dir: Path | None = None,
     mock_override: MockOverrideFn | None = None,
+    mock_tool_calls_override: MockToolCallsFn | None = None,
     on_dispatch_inspect: Callable[[PairSpec, str, DispatchRequest], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute counterbalanced arms for ``spec`` with physical zero-oracle worktrees."""
-    _rmtree_clean(pair_work_dir)
-    pair_work_dir.mkdir(parents=True, exist_ok=True)
-    audit_root = pair_work_dir / "context_audit"
-    audit_root.mkdir(parents=True, exist_ok=True)
-
-    repos = _create_seeded_pair_repos(pair_work_dir, spec)
-    seed_dir: Path = repos["seed_dir"]
-    baseline_commit: str = repos["baseline_commit"]
-    live_ledger = pair_work_dir / "live_ledger.db"
-
+    """Execute counterbalanced arms for ``spec`` in detached temp repos & separated ledgers."""
     cmd_timeout = min(max(10, int(timeout_s)), 600)
-    # ControlPlane runs ONLY public smoke tests (`tests/`) during Worker acceptance;
-    # `.eval_oracle/` physically does not exist anywhere in the Worker worktree!
     cp_assertion = ArtifactAssertion(
         kind="command_exit_zero",
         target=f"public-smoke-{spec.pair_id.lower()}",
         argv=["python", "-m", "pytest", "-q", "tests"],
-        immutable_paths=["tests", "pytest.ini", "conftest.py"],
+        immutable_paths=["AGENTS.md", "tests", "pytest.ini", "conftest.py"],
         timeout_s=cmd_timeout,
     )
 
-    arm_by_idem: dict[str, str] = {
-        f"t62v2-{spec.pair_id.lower()}-c0": "c0",
-        f"t62v2-{spec.pair_id.lower()}-c1": "c1",
-    }
-    observed_dispatch_order: list[str] = []
-    worktree_oracle_checks: dict[str, dict[str, Any]] = {}
-
-    if mode == "dry-run":
-        def _mock_handler(req: DispatchRequest) -> MockJobOutcome:
-            arm_key = arm_by_idem[req.idempotency_key]
-            observed_dispatch_order.append(arm_key)
-            worktree_oracle_checks[arm_key] = verify_worktree_has_no_oracle(
-                Path(req.cwd), spec
-            )
-            if on_dispatch_inspect is not None:
-                on_dispatch_inspect(spec, arm_key, req)
-            if mock_override is not None:
-                custom = mock_override(spec, arm_key, req)
-                if custom is not None:
-                    return custom
-            code = spec.mock_c0_code if arm_key == "c0" else spec.mock_c1_code
-            return MockJobOutcome(
-                state=TaskState.SUCCEEDED,
-                files_to_write={spec.target_file: code},
-                bookkeeping_files={"run.log": f"mock-cli {spec.pair_id} {arm_key}\n"},
-                summary=f"mock-cli:{spec.pair_id}:{arm_key}",
-            )
-
-        adapter: Any = MockCLIAdapter(handler=_mock_handler, auto_settle=False)
-        dispatch_policy = DispatchPolicy(mode="agent", isolation="none")
-        adapter_name = "mock-cli"
-    elif mode == "real":
-        from adapters.codebuddy.adapter import CodeBuddyAdapter
-        from adapters.codebuddy.client import Api
-
-        api = Api(base=worker_base_url, password=worker_password)
-        adapter = CodeBuddyAdapter(api, autologin=True)
-        dispatch_policy = DispatchPolicy(mode="agent", isolation="worktree")
-        adapter_name = "codebuddy"
-    else:
-        raise ValueError(f"unsupported mode: {mode!r}")
-
-    store = TaskStore(live_ledger)
-    wal_checkpoint_tuple: tuple[int, int, int] = (-1, -1, -1)
-    submitted_info: dict[str, dict[str, Any]] = {}
-    arm_elapsed: dict[str, float] = {}
-    c1_seed_stats: dict[str, Any] = {}
-    circuit_breaker_hit: str | None = None
     execution_order = list(spec.execution_order)
+    observed_dispatch_order: list[str] = []
+    arm_records: dict[str, dict[str, Any]] = {}
+    wal_checkpoints: dict[str, dict[str, int]] = {}
+    circuit_breaker_hit: str | None = None
+    baseline_commit: str = ""
 
+    # Stage archived ledgers in a detached temp dir until BOTH arms finish!
+    stage_dir = _mkdtemp_detached("thub-stage-")
     try:
-        ctx_loop = ProjectContextUpdateLoop(
-            store, repo_root=audit_root, owner=f"t62v2-{spec.pair_id.lower()}"
-        )
-        plane = ControlPlane(
-            adapter,
-            store,
-            policy=dispatch_policy,
-            require_registered_projects=True,
-            context_updates=ctx_loop,
-            worker_instance_id=f"wi-t62v2-{mode}",
-        )
-        svc = ProjectService(plane)
-        ctx_store = ProjectContextStore(store)
-
-        projects = {
-            "c0": plane.register_project(
-                f"t62v2-{spec.pair_id.lower()}-c0",
-                str(repos["c0"]),
-                default_adapter=adapter_name,
-                policy=dispatch_policy,
-            ),
-            "c1": plane.register_project(
-                f"t62v2-{spec.pair_id.lower()}-c1",
-                str(repos["c1"]),
-                default_adapter=adapter_name,
-                policy=dispatch_policy,
-            ),
-        }
-
-        c1_seed_stats = _populate_c1_governed_memory(
-            store, ctx_store, ctx_loop, projects["c1"]["id"], repos["c1"], audit_root, spec
-        )
-
-        # Execute arms strictly one-by-one in counterbalanced `execution_order`
         for arm_key in execution_order:
-            proj = projects[arm_key]
-            # Verify physical absence of .eval_oracle in repo BEFORE dispatch
-            pre_check = verify_worktree_has_no_oracle(repos[arm_key], spec)
-            worktree_oracle_checks[arm_key] = pre_check
+            repo_bundle = _create_isolated_arm_repo(spec)
+            repo_parent: Path = repo_bundle["repo_parent"]
+            repo_dir: Path = repo_bundle["repo_dir"]
+            origin_dir: Path = repo_bundle["origin_dir"]
+            baseline_commit = repo_bundle["baseline_commit"]
 
-            built = svc.build_task_context(
-                proj["id"],
-                spec.visible_prompt,
-                assertions=[cp_assertion],
-                target_paths=[spec.target_file],
-            )
-            idem = f"t62v2-{spec.pair_id.lower()}-{arm_key}"
-            sub = svc.submit_project_task(
-                proj["id"],
-                spec.visible_prompt,
-                assertions=[cp_assertion],
-                idempotency_key=idem,
-                title=f"{spec.pair_id} {arm_key}",
-                scope=[spec.target_file],
-                timeout_s=max(60, int(timeout_s)),
-            )
-            submitted_info[arm_key] = {
-                "project_id": proj["id"],
-                "task_id": sub["task_id"],
-                "built_governance": dict(built.governance),
-                "built_warnings": list(built.warnings),
-                "prompt_chars": len(built.effective_prompt),
-                "prompt_leak_check": check_prompt_no_leak(built.effective_prompt, spec),
-            }
+            ledger_dir = _mkdtemp_detached("thub-ledger-")
+            post_eval_dir = _mkdtemp_detached("thub-oracle-")
+            mock_logs_dir = _mkdtemp_detached("thub-mocklogs-") if mode == "dry-run" else None
+
+            # Verify repo & ledger directories are strictly non-nested
+            if _is_path_within_roots(ledger_dir, [repo_parent]) or _is_path_within_roots(
+                repo_dir, [ledger_dir]
+            ):
+                raise RuntimeError("Invalid setup: repo_dir and ledger_dir must not nest")
+
+            live_ledger = ledger_dir / "ledger.db"
+            audit_root = ledger_dir / "context_audit"
+            audit_root.mkdir(parents=True, exist_ok=True)
+
+            hierarchy_check = verify_detached_repo_hierarchy(repo_dir)
+            worktree_oracle_check = verify_worktree_has_no_oracle(repo_dir, spec)
+
+            captured_outcome: dict[str, MockJobOutcome] = {}
+            captured_extra_calls: dict[str, list[dict[str, Any]]] = {}
 
             if mode == "dry-run":
-                t0 = time.monotonic()
-                dispatched = plane.dispatch_next(
-                    f"owner-{spec.pair_id}-{arm_key}", concurrency_limit=1
-                )
-                assert dispatched is not None and dispatched["task_id"] == sub["task_id"]
-                adapter.settle(dispatched["worker_job_id"])
-                plane.refresh_known_jobs()
-                arm_elapsed[arm_key] = round(time.monotonic() - t0, 3)
-            else:
-                rt = ControlPlaneRuntime(
-                    plane,
-                    RuntimeConfig(
-                        dispatch_interval_s=1.0,
-                        known_refresh_interval_s=3.0,
-                        orphan_scan_interval_s=60.0,
-                        max_concurrent_tasks=1,
-                        max_dispatch_per_cycle=1,
-                        starting_timeout_s=float(max(120, timeout_s)),
-                    ),
-                    owner=f"rt-{spec.pair_id.lower()}-{arm_key}",
-                )
-                observed_dispatch_order.append(arm_key)
-                t_start = time.monotonic()
-                deadline = t_start + float(max(60, timeout_s))
-                while time.monotonic() < deadline:
-                    rt.run_due()
-                    rec_now = store.get(sub["task_id"]) or {}
-                    wt_path = rec_now.get("worktree")
-                    if wt_path and Path(wt_path).is_dir():
-                        wt_check = verify_worktree_has_no_oracle(Path(wt_path), spec)
+                def _make_mock_handler(cur_arm: str):
+                    def _mock_handler(req: DispatchRequest) -> MockJobOutcome:
+                        observed_dispatch_order.append(cur_arm)
+                        wt_check = verify_worktree_has_no_oracle(Path(req.cwd), spec)
                         if not wt_check["clean"]:
-                            worktree_oracle_checks[arm_key] = wt_check
-                    if rec_now.get("state") in ("succeeded", "failed", "cancelled", "lost"):
-                        arm_elapsed[arm_key] = round(time.monotonic() - t_start, 3)
-                        break
-                    if rec_now.get("state") == "dispatch_unknown":
-                        arm_elapsed[arm_key] = round(time.monotonic() - t_start, 3)
-                        circuit_breaker_hit = f"dispatch_unknown on {spec.pair_id} {arm_key}"
-                        break
-                    time.sleep(2.0)
-
-                rec_end = store.get(sub["task_id"]) or {}
-                if rec_end.get("state") not in ("succeeded", "failed", "cancelled", "lost"):
-                    try:
-                        plane.cancel(sub["task_id"])
-                    except Exception:  # noqa: BLE001
-                        store.update(
-                            sub["task_id"],
-                            state=TaskState.FAILED.value,
-                            verdict=Verdict.REJECTED.value,
-                            queue_status="needs_human",
+                            worktree_oracle_check["clean"] = False
+                            worktree_oracle_check["violations"].extend(wt_check["violations"])
+                        if on_dispatch_inspect is not None:
+                            on_dispatch_inspect(spec, cur_arm, req)
+                        if mock_tool_calls_override is not None:
+                            extra = mock_tool_calls_override(spec, cur_arm, req)
+                            if extra:
+                                captured_extra_calls["calls"] = list(extra)
+                        if mock_override is not None:
+                            custom = mock_override(spec, cur_arm, req)
+                            if custom is not None:
+                                captured_outcome["out"] = custom
+                                return custom
+                        code = spec.mock_c0_code if cur_arm == "c0" else spec.mock_c1_code
+                        default_out = MockJobOutcome(
+                            state=TaskState.SUCCEEDED,
+                            files_to_write={spec.target_file: code},
+                            bookkeeping_files={"run.log": f"mock-cli {spec.pair_id} {cur_arm}\n"},
+                            summary=f"mock-cli:{spec.pair_id}:{cur_arm}",
                         )
-                    arm_elapsed.setdefault(arm_key, round(time.monotonic() - t_start, 3))
+                        captured_outcome["out"] = default_out
+                        return default_out
+                    return _mock_handler
+
+                adapter: Any = MockCLIAdapter(
+                    handler=_make_mock_handler(arm_key), auto_settle=False
+                )
+                dispatch_policy = DispatchPolicy(mode="agent", isolation="none")
+                adapter_name = "mock-cli"
+            elif mode == "real":
+                from adapters.codebuddy.adapter import CodeBuddyAdapter
+                from adapters.codebuddy.client import Api
+
+                api = Api(base=worker_base_url, password=worker_password)
+                adapter = CodeBuddyAdapter(api, autologin=True)
+                dispatch_policy = DispatchPolicy(mode="agent", isolation="worktree")
+                adapter_name = "codebuddy"
+            else:
+                raise ValueError(f"unsupported mode: {mode!r}")
+
+            store = TaskStore(live_ledger)
+            wal_tuple = (-1, -1, -1)
+            try:
+                ctx_loop = ProjectContextUpdateLoop(
+                    store, repo_root=audit_root, owner=f"ctx-{spec.pair_id.lower()}-{arm_key}"
+                )
+                plane = ControlPlane(
+                    adapter,
+                    store,
+                    policy=dispatch_policy,
+                    require_registered_projects=True,
+                    context_updates=ctx_loop,
+                    worker_instance_id=f"wi-t62v2-{mode}",
+                )
+                svc = ProjectService(plane)
+                ctx_store = ProjectContextStore(store)
+
+                proj = plane.register_project(
+                    f"telemetry-hub-{spec.pair_id.lower()}",
+                    str(repo_dir),
+                    default_adapter=adapter_name,
+                    policy=dispatch_policy,
+                )
+
+                c1_seed_stats: dict[str, Any] = {}
+                if arm_key == "c1":
+                    c1_seed_stats = _populate_c1_governed_memory(
+                        store, ctx_store, ctx_loop, proj["id"], repo_dir, audit_root, spec
+                    )
+
+                built = svc.build_task_context(
+                    proj["id"],
+                    spec.visible_prompt,
+                    assertions=[cp_assertion],
+                    target_paths=[spec.target_file],
+                )
+                idem = f"t62v2-{spec.pair_id.lower()}-{arm_key}"
+                sub = svc.submit_project_task(
+                    proj["id"],
+                    spec.visible_prompt,
+                    assertions=[cp_assertion],
+                    idempotency_key=idem,
+                    title=f"telemetry-hub {spec.pair_id}",
+                    scope=[spec.target_file],
+                    timeout_s=max(60, int(timeout_s)),
+                )
+
+                prompt_leak_check = check_prompt_no_leak(built.effective_prompt, spec)
+
+                if mode == "dry-run":
+                    t0 = time.monotonic()
+                    dispatched = plane.dispatch_next(
+                        f"owner-{spec.pair_id}-{arm_key}", concurrency_limit=1
+                    )
+                    assert dispatched is not None and dispatched["task_id"] == sub["task_id"]
+                    adapter.settle(dispatched["worker_job_id"])
+                    plane.refresh_known_jobs()
+                    elapsed_s = round(time.monotonic() - t0, 3)
+                    rec_done = store.get(sub["task_id"]) or {}
+                    assert mock_logs_dir is not None
+                    _write_mock_session_jsonl(
+                        mock_logs_dir,
+                        str(rec_done.get("session_id") or "mock-session"),
+                        repo_dir,
+                        captured_outcome["out"],
+                        captured_extra_calls.get("calls"),
+                    )
+                else:
+                    rt = ControlPlaneRuntime(
+                        plane,
+                        RuntimeConfig(
+                            dispatch_interval_s=1.0,
+                            known_refresh_interval_s=3.0,
+                            orphan_scan_interval_s=60.0,
+                            max_concurrent_tasks=1,
+                            max_dispatch_per_cycle=1,
+                            starting_timeout_s=float(max(120, timeout_s)),
+                        ),
+                        owner=f"rt-{spec.pair_id.lower()}-{arm_key}",
+                    )
+                    observed_dispatch_order.append(arm_key)
+                    t_start = time.monotonic()
+                    deadline = t_start + float(max(60, timeout_s))
+                    elapsed_s = 0.0
+                    while time.monotonic() < deadline:
+                        rt.run_due()
+                        rec_now = store.get(sub["task_id"]) or {}
+                        wt_path = rec_now.get("worktree")
+                        if wt_path and Path(wt_path).is_dir():
+                            wt_check = verify_worktree_has_no_oracle(Path(wt_path), spec)
+                            if not wt_check["clean"]:
+                                worktree_oracle_check = wt_check
+                        if rec_now.get("state") in ("succeeded", "failed", "cancelled", "lost"):
+                            elapsed_s = round(time.monotonic() - t_start, 3)
+                            break
+                        if rec_now.get("state") == "dispatch_unknown":
+                            elapsed_s = round(time.monotonic() - t_start, 3)
+                            circuit_breaker_hit = f"dispatch_unknown on {spec.pair_id} {arm_key}"
+                            break
+                        time.sleep(2.0)
+
                     rec_end = store.get(sub["task_id"]) or {}
+                    if rec_end.get("state") not in ("succeeded", "failed", "cancelled", "lost"):
+                        try:
+                            plane.cancel(sub["task_id"])
+                        except Exception:  # noqa: BLE001
+                            store.update(
+                                sub["task_id"],
+                                state=TaskState.FAILED.value,
+                                verdict=Verdict.REJECTED.value,
+                                queue_status="needs_human",
+                            )
+                        if elapsed_s == 0.0:
+                            elapsed_s = round(time.monotonic() - t_start, 3)
+                        rec_end = store.get(sub["task_id"]) or {}
 
-                cb_warn = _detect_circuit_breaker_warnings(rec_end.get("warnings") or [])
-                if cb_warn:
-                    circuit_breaker_hit = f"{spec.pair_id} {arm_key}: {cb_warn}"
-                    break
-                if circuit_breaker_hit:
-                    break
+                    cb_warn = _detect_circuit_breaker_warnings(rec_end.get("warnings") or [])
+                    if cb_warn and not circuit_breaker_hit:
+                        circuit_breaker_hit = f"{spec.pair_id} {arm_key}: {cb_warn}"
 
-        # Collect arm records & run post-hoc isolated oracle evaluation on completed arms
-        bookkeeping_prefixes = adapter.bookkeeping_prefixes()
-        arm_records: dict[str, dict[str, Any]] = {}
-        for arm_key in ("c0", "c1"):
-            if arm_key not in submitted_info:
-                continue
-            tid = submitted_info[arm_key]["task_id"]
-            rec = store.get(tid) or {}
-            eval_dir = Path(rec.get("worktree") or repos[arm_key])
-            if not eval_dir.is_dir():
-                eval_dir = repos[arm_key]
-            diff_info = inspect_worktree_changes(
-                eval_dir, baseline_commit, [spec.target_file], bookkeeping_prefixes
-            )
-            cp_verdict = str(rec.get("verdict") or "")
-            oracle_eval = evaluate_post_hoc_oracle(
-                seed_dir=seed_dir,
-                worker_eval_dir=eval_dir,
-                post_eval_dir=pair_work_dir / "post_eval" / arm_key,
-                baseline_commit=baseline_commit,
-                spec=spec,
-                worker_state=str(rec.get("state") or "unknown"),
-                controlplane_verdict=cp_verdict,
-                bookkeeping_prefixes=bookkeeping_prefixes,
-                timeout_s=cmd_timeout,
-            )
-            attempts = store.attempts(tid)
-            arm_records[arm_key] = {
-                "arm": arm_key,
-                "role": "without_memory" if arm_key == "c0" else "with_governed_memory",
-                "project_id": submitted_info[arm_key]["project_id"],
-                "task_id": tid,
-                "attempt_id": rec.get("current_attempt_id") or (attempts[-1]["id"] if attempts else None),
-                "session_id": rec.get("session_id"),
-                "state": rec.get("state"),
-                "controlplane_verdict": cp_verdict,
-                "oracle_verdict": oracle_eval["oracle_verdict"],
-                "verdict": oracle_eval["oracle_verdict"],
-                "context_version": int(rec.get("context_version") or 0),
-                "context_entry_refs": list(rec.get("context_entry_refs") or []),
-                "prompt_chars": submitted_info[arm_key]["prompt_chars"],
-                "prompt_leak_check": submitted_info[arm_key]["prompt_leak_check"],
-                "worktree_no_oracle_during_exec": worktree_oracle_checks.get(
-                    arm_key, {"clean": False, "violations": ["missing_check"]}
-                ),
-                "governance": (
-                    submitted_info[arm_key]["built_governance"]
-                    if arm_key == "c0"
-                    else {**submitted_info[arm_key]["built_governance"], **c1_seed_stats}
-                ),
-                "context_warnings": submitted_info[arm_key]["built_warnings"],
-                "controlplane_assertion_results": list(rec.get("assertion_results") or []),
-                "oracle_assertion_results": oracle_eval["oracle_assertion_results"],
-                "assertion_results": oracle_eval["oracle_assertion_results"],
-                "warnings": list(rec.get("warnings") or []),
-                "elapsed_s": arm_elapsed.get(arm_key, 0.0),
-                **diff_info,
-            }
+                rec = store.get(sub["task_id"]) or {}
+                wt_raw = rec.get("worktree")
+                eval_dir = Path(wt_raw) if (wt_raw and Path(wt_raw).is_dir()) else repo_dir
+                bookkeeping_prefixes = adapter.bookkeeping_prefixes()
 
-        with store.db.lock:
-            row = store.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            wal_checkpoint_tuple = (int(row[0]), int(row[1]), int(row[2]))
+                diff_info = inspect_worktree_changes(
+                    eval_dir, baseline_commit, [spec.target_file], bookkeeping_prefixes
+                )
+                cp_verdict = str(rec.get("verdict") or "")
+                oracle_eval = evaluate_post_hoc_oracle(
+                    worker_eval_dir=eval_dir,
+                    post_eval_dir=post_eval_dir,
+                    baseline_commit=baseline_commit,
+                    spec=spec,
+                    worker_state=str(rec.get("state") or "unknown"),
+                    controlplane_verdict=cp_verdict,
+                    bookkeeping_prefixes=bookkeeping_prefixes,
+                    timeout_s=cmd_timeout,
+                )
+
+                logs_root = (
+                    mock_logs_dir
+                    if mode == "dry-run"
+                    else ((worker_cfg_dir / "projects") if worker_cfg_dir else None)
+                )
+                boundary_audit = audit_worker_tool_boundaries(
+                    session_logs_root=logs_root,
+                    session_id=rec.get("session_id"),
+                    arm_repo_dir=repo_dir,
+                    worktree_dir=Path(wt_raw) if (wt_raw and Path(wt_raw).exists()) else None,
+                    worker_state=str(rec.get("state") or "unknown"),
+                )
+                if not hierarchy_check["clean"]:
+                    boundary_audit["clean"] = False
+                    boundary_audit["violations"].extend(hierarchy_check["violations"])
+
+                if mode == "real" and boundary_audit["violations"] and not circuit_breaker_hit:
+                    circuit_breaker_hit = (
+                        f"{spec.pair_id} {arm_key}: boundary_violation: "
+                        f"{boundary_audit['violations'][0]}"
+                    )
+
+                attempts = store.attempts(sub["task_id"])
+                arm_records[arm_key] = {
+                    "arm": arm_key,
+                    "role": "without_memory" if arm_key == "c0" else "with_governed_memory",
+                    "project_id": proj["id"],
+                    "task_id": sub["task_id"],
+                    "attempt_id": rec.get("current_attempt_id") or (attempts[-1]["id"] if attempts else None),
+                    "session_id": rec.get("session_id"),
+                    "state": rec.get("state"),
+                    "controlplane_verdict": cp_verdict,
+                    "oracle_verdict": oracle_eval["oracle_verdict"],
+                    "verdict": oracle_eval["oracle_verdict"],
+                    "context_version": int(rec.get("context_version") or 0),
+                    "context_entry_refs": list(rec.get("context_entry_refs") or []),
+                    "prompt_chars": len(built.effective_prompt),
+                    "prompt_leak_check": prompt_leak_check,
+                    "worktree_no_oracle_during_exec": worktree_oracle_check,
+                    "detached_hierarchy_check": hierarchy_check,
+                    "boundary_audit": boundary_audit,
+                    "boundary_violations": list(boundary_audit["violations"]),
+                    "governance": (
+                        dict(built.governance)
+                        if arm_key == "c0"
+                        else {**dict(built.governance), **c1_seed_stats}
+                    ),
+                    "context_warnings": list(built.warnings),
+                    "controlplane_assertion_results": list(rec.get("assertion_results") or []),
+                    "oracle_assertion_results": oracle_eval["oracle_assertion_results"],
+                    "assertion_results": oracle_eval["oracle_assertion_results"],
+                    "warnings": list(rec.get("warnings") or []),
+                    "elapsed_s": elapsed_s,
+                    **diff_info,
+                }
+
+                with store.db.lock:
+                    row = store.db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    wal_tuple = (int(row[0]), int(row[1]), int(row[2]))
+            finally:
+                store.close()
+                if live_ledger.is_file():
+                    shutil.copy2(live_ledger, stage_dir / f"ledger_{arm_key}.db")
+                wal_left = live_ledger.with_name(live_ledger.name + "-wal")
+                wal_bytes = wal_left.stat().st_size if wal_left.exists() else 0
+                wal_checkpoints[arm_key] = {
+                    "busy": wal_tuple[0],
+                    "log_frames": wal_tuple[1],
+                    "checkpointed_frames": wal_tuple[2],
+                    "wal_bytes_after_close": wal_bytes,
+                }
+                _rmtree_clean(ledger_dir)
+                _rmtree_clean(post_eval_dir)
+                _rmtree_clean(mock_logs_dir)
+                _rmtree_clean(repo_parent)
+                _rmtree_clean(origin_dir)
+
+            if circuit_breaker_hit:
+                break
+
+        pair_archive_dir.mkdir(parents=True, exist_ok=True)
+        for staged_db in stage_dir.glob("ledger_*.db"):
+            shutil.copy2(staged_db, pair_archive_dir / staged_db.name)
     finally:
-        store.close()
-
-    pair_archive_dir.mkdir(parents=True, exist_ok=True)
-    archived_ledger = pair_archive_dir / "ledger.db"
-    shutil.copy2(live_ledger, archived_ledger)
-    wal_leftover = live_ledger.with_name(live_ledger.name + "-wal")
-    wal_bytes_after_close = wal_leftover.stat().st_size if wal_leftover.exists() else 0
+        _rmtree_clean(stage_dir)
 
     ro_audit = (
-        verify_archived_ledger_readonly(archived_ledger, arm_records)
+        verify_archived_pair_ledgers_readonly(pair_archive_dir, arm_records)
         if set(arm_records.keys()) == {"c0", "c1"}
         else {"recoverable": False, "problems": ["incomplete_pair_due_to_circuit_breaker"]}
+    )
+
+    pair_boundary_violations = [
+        f"{arm_key}: {v}"
+        for arm_key in ("c0", "c1")
+        for v in arm_records.get(arm_key, {}).get("boundary_violations", [])
+    ]
+    all_wal_busy_zero = bool(wal_checkpoints) and all(
+        w.get("busy") == 0 for w in wal_checkpoints.values()
     )
 
     pair_record = {
@@ -1099,24 +1533,28 @@ def run_single_pair(
         "real_worker_executed": mode == "real",
         "baseline_commit": baseline_commit,
         "circuit_breaker_reason": circuit_breaker_hit,
+        "boundary_violations": pair_boundary_violations,
         "wal_checkpoint_truncate": {
-            "busy": wal_checkpoint_tuple[0],
-            "log_frames": wal_checkpoint_tuple[1],
-            "checkpointed_frames": wal_checkpoint_tuple[2],
-            "wal_bytes_after_close": wal_bytes_after_close,
+            "busy": 0 if all_wal_busy_zero else 1,
+            "arms": wal_checkpoints,
         },
-        "ledger_archive_rel": f"archives/{spec.pair_id}/ledger.db",
+        "ledger_archive_rels": {
+            "c0": f"archives/{spec.pair_id}/ledger_c0.db",
+            "c1": f"archives/{spec.pair_id}/ledger_c1.db",
+        },
         "ledger_recoverable": ro_audit["recoverable"],
         "ledger_audit_problems": ro_audit["problems"],
         "complete": (
             circuit_breaker_hit is None
             and set(arm_records.keys()) == {"c0", "c1"}
             and ro_audit["recoverable"]
-            and wal_checkpoint_tuple[0] == 0
+            and all_wal_busy_zero
+            and len(pair_boundary_violations) == 0
             and all(
                 arm_records[k]["oracle_verdict"] in ("verified", "rejected", "inconclusive")
                 and arm_records[k]["prompt_leak_check"]["clean"]
                 and arm_records[k]["worktree_no_oracle_during_exec"]["clean"]
+                and len(arm_records[k]["boundary_violations"]) == 0
                 for k in ("c0", "c1")
             )
         ),
@@ -1137,7 +1575,8 @@ def run_single_pair(
 def _arm_is_verified(arm: dict[str, Any]) -> bool:
     cp_ok = arm.get("controlplane_verdict", arm.get("verdict")) == "verified"
     oracle_ok = arm.get("oracle_verdict", arm.get("verdict")) == "verified"
-    return bool(cp_ok and oracle_ok)
+    boundary_ok = len(arm.get("boundary_violations") or []) == 0
+    return bool(cp_ok and oracle_ok and boundary_ok)
 
 
 def evaluate_contrast_outcome(
@@ -1160,6 +1599,18 @@ def evaluate_contrast_outcome(
         for p in valid_pairs
         for k in ("c0", "c1")
         if not p["arms"][k].get("worktree_no_oracle_during_exec", {"clean": True})["clean"]
+    ]
+    boundary_violations = [
+        f"{p['pair_id']}:{item}"
+        for p in pair_records
+        for item in (
+            p.get("boundary_violations")
+            or [
+                f"{k}: {v}"
+                for k in ("c0", "c1")
+                for v in ((p.get("arms") or {}).get(k) or {}).get("boundary_violations", [])
+            ]
+        )
     ]
 
     n = len(valid_pairs)
@@ -1201,6 +1652,7 @@ def evaluate_contrast_outcome(
         "ledger_recoverable_rate": round(recoverable_rate, 4),
         "prompt_leak_violations": leak_violations,
         "disk_oracle_leak_violations": disk_oracle_violations,
+        "boundary_violations": boundary_violations,
         "c0_verified": c0_ver,
         "c1_verified": c1_ver,
         "c0_verified_rate": round(c0_ver / n, 4) if n else 0.0,
@@ -1228,9 +1680,13 @@ def evaluate_contrast_outcome(
         or recoverable_rate < 1.0
         or leak_violations
         or disk_oracle_violations
+        or boundary_violations
     ):
         verdict = "INCONCLUSIVE"
-        reason = "prerequisite completeness, isolation, or ledger_recoverable gate not met"
+        reason = (
+            "prerequisite completeness, isolation, boundary_violations, or "
+            "ledger_recoverable gate not met"
+        )
     elif (
         delta_all <= -2
         or track_b_regressions >= 2
@@ -1264,19 +1720,20 @@ def evaluate_contrast_outcome(
 
 def _try_load_resumed_pair(pair_archive_dir: Path) -> dict[str, Any] | None:
     record_file = pair_archive_dir / "pair_record.json"
-    ledger_file = pair_archive_dir / "ledger.db"
-    if not (record_file.is_file() and ledger_file.is_file()):
+    c0_db = pair_archive_dir / "ledger_c0.db"
+    c1_db = pair_archive_dir / "ledger_c1.db"
+    if not (record_file.is_file() and c0_db.is_file() and c1_db.is_file()):
         return None
     try:
         record = json.loads(record_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if not record.get("complete"):
+    if not record.get("complete") or (record.get("boundary_violations") or []):
         return None
     arms = record.get("arms") or {}
     if set(arms.keys()) != {"c0", "c1"}:
         return None
-    ro_audit = verify_archived_ledger_readonly(ledger_file, arms)
+    ro_audit = verify_archived_pair_ledgers_readonly(pair_archive_dir, arms)
     if not ro_audit["recoverable"]:
         return None
     return record
@@ -1290,8 +1747,9 @@ def run_benchmark(
     timeout_s: int = 120,
     run_dir: Path | None = None,
     resume_dir: Path | None = None,
-    worker_base_url: str = "http://127.0.0.1:8787",
+    worker_base_url: str = "auto",
     mock_override: MockOverrideFn | None = None,
+    mock_tool_calls_override: MockToolCallsFn | None = None,
     on_dispatch_inspect: Callable[[PairSpec, str, DispatchRequest], None] | None = None,
 ) -> dict[str, Any]:
     """Execute selected paired evaluations and write immutable summary."""
@@ -1304,7 +1762,7 @@ def run_benchmark(
         base_dir = Path(run_dir).resolve()
         base_dir.mkdir(parents=True, exist_ok=True)
     elif mode == "dry-run":
-        base_dir = Path(tempfile.mkdtemp(prefix="t62v2-dryrun-"))
+        base_dir = _mkdtemp_detached("t62v2-dryrun-")
         owns_temp = True
     else:
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -1316,15 +1774,17 @@ def run_benchmark(
     executed_pair_ids: list[str] = []
     circuit_breaker_tripped = False
     circuit_breaker_reason: str | None = None
-    owned_server_port: int | None = None
+    server_ctx: dict[str, Any] | None = None
     effective_base_url = worker_base_url
     effective_password: str | None = None
+    effective_cfg_dir: Path | None = None
 
     try:
         if mode == "real":
-            effective_base_url, effective_password, owned_server_port = (
-                _ensure_real_worker_server(worker_base_url, base_dir)
-            )
+            server_ctx = _ensure_real_worker_server(worker_base_url)
+            effective_base_url = server_ctx["base_url"]
+            effective_password = server_ctx["password"]
+            effective_cfg_dir = server_ctx["cfg_dir"]
 
         consecutive_infra_failures = 0
         for spec in specs:
@@ -1336,17 +1796,17 @@ def run_benchmark(
                     resumed_pair_ids.append(spec.pair_id)
                     continue
 
-            work_dir = base_dir / "work" / spec.pair_id
             try:
                 rec = run_single_pair(
                     spec,
-                    work_dir,
                     archive_dir,
                     mode=mode,
                     timeout_s=timeout_s,
                     worker_base_url=effective_base_url,
                     worker_password=effective_password,
+                    worker_cfg_dir=effective_cfg_dir,
                     mock_override=mock_override,
+                    mock_tool_calls_override=mock_tool_calls_override,
                     on_dispatch_inspect=on_dispatch_inspect,
                 )
             except CircuitBreakerTripped as cb_exc:
@@ -1375,7 +1835,6 @@ def run_benchmark(
                 else:
                     consecutive_infra_failures = 0
 
-        # Full protocol verdict always checks against the full 8-pair suite in live mode
         planned_total = (
             len(PAIR_SPECS)
             if (pair_ids is None and max_pairs is None)
@@ -1407,6 +1866,9 @@ def run_benchmark(
                     "track": r["track"],
                     "execution_order": r.get("execution_order"),
                     "ledger_recoverable": r["ledger_recoverable"],
+                    "boundary_violations": r.get("boundary_violations", []),
+                    "c0_boundary_violations": r["arms"].get("c0", {}).get("boundary_violations", []),
+                    "c1_boundary_violations": r["arms"].get("c1", {}).get("boundary_violations", []),
                     "c0_controlplane_verdict": r["arms"].get("c0", {}).get("controlplane_verdict"),
                     "c0_oracle_verdict": r["arms"].get("c0", {}).get("oracle_verdict"),
                     "c1_controlplane_verdict": r["arms"].get("c1", {}).get("controlplane_verdict"),
@@ -1435,7 +1897,7 @@ def run_benchmark(
             )
         return summary
     finally:
-        _stop_owned_worker_server(owned_server_port)
+        _stop_owned_worker_server(server_ctx)
         if owns_temp:
             _rmtree_clean(base_dir)
 
@@ -1458,7 +1920,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout-s", type=int, default=120)
     ap.add_argument("--output-dir", type=Path, default=None)
     ap.add_argument("--resume-dir", type=Path, default=None)
-    ap.add_argument("--worker-base", default="http://127.0.0.1:8787")
+    ap.add_argument("--worker-base", default="auto")
     args = ap.parse_args(argv)
 
     pair_ids = (
@@ -1485,6 +1947,7 @@ def main(argv: list[str] | None = None) -> int:
         and metrics["ledger_recoverable_rate"] == 1.0
         and metrics["prompt_leak_violations"] == []
         and metrics["disk_oracle_leak_violations"] == []
+        and metrics["boundary_violations"] == []
     )
     return 0 if ok else 1
 
