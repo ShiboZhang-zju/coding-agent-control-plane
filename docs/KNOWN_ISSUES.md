@@ -186,7 +186,7 @@ Knowledge 章节不再将 candidate/unverified 条目误称为 verified。
 | M4F-R02 | `ProjectMemoryMarkdown.preview/apply()` | verified Entry 的实质修改被拒绝；当前没有“修改后降级、重新验证、重新晋升”的完整工作流。 | 编辑 verified Entry body 后 preview，检查 `can_apply=false`；若确需修改，仍需未来独立审核设计。 | 未实现；T58 已证明 fail-closed |
 | M4F-R03 | `scripts/t59_memory_injection_acceptance.py` | T59 证明 ContextBuilder 的两个/多个独立 WorkItem Prompt 正确冻结与更新，但没有启动真实 CodeBuddy、真实模型或两个真实 Session。 | 在真实本地项目执行“LD 对话 → Worker → M2 candidate → Human Markdown edit/apply → 新 Session”，核对 provenance 和 verifier。 | BLOCKED：本轮按要求未运行真实模型/Worker |
 | M4F-R04 | 严格 Front Matter 子集 | 为避免危险反序列化和新增依赖，只接受导出器产生的根级标量/字符串列表子集，不是通用 YAML 编辑器。 | 使用 anchor、tag、block scalar、重复/未知字段；应明确拒绝。 | 设计边界；T58 Pass |
-| M4F-R05 | M2 自动候选治理 | Phase 1 引入 `lifecycle_status`（`active`/`superseded`/`stale`/`archived`）、内容指纹去重（`content_fingerprint`）、跨分支防误杀 `reconcile_candidate_staleness()` 与 Tier-2 作用域相关性门控；`ProjectMemoryMarkdown.export()` 默认只导出 `active` 条目并保留 `T58–T61` 双向兼容。 | `tests/test_phase1_candidate_governance.py` + `scripts/t77_memory_governance_ablation.py`（3 臂离线消融）。真机对照收益仍待实测（见 `T62-F05`）。 | **机制已落地并离线验证（Phase 1）；真机对照待跑** |
+| M4F-R05 | M2 自动候选治理 | Phase 1 引入 `lifecycle_status`（`active`/`superseded`/`stale`/`archived`）、内容指纹去重（`content_fingerprint`）、跨分支防误杀 `reconcile_candidate_staleness()` 与 Tier-2 作用域相关性门控；`ProjectMemoryMarkdown.export()` 默认只导出 `active` 条目并保留 `T58–T61` 双向兼容。 | `tests/test_phase1_candidate_governance.py` + `scripts/t77_memory_governance_ablation.py` + 真机 `evidence/project/T78-t62v2-memory-contrast.json`（8 组共拦截 `scope_filtered=51, deduplicated=32, stale=8, superseded=16`，`scope_purity_c1=1.0`）。 | **机制与防扩散已真机验证（Phase 1 + Phase 5B `T78`）** |
 | M4F-R06 | `controlplane/project_memory_md.py::export()` | 导出器以 LF 落盘，`Path.write_text`（Windows 默认换行转换）或编辑器会把同一 Entry 改写为 CRLF；原实现按**原始字节**比较，于是把纯换行差异判为"本地编辑"，一次 apply 之后普通 `memory-export` 永久拒绝导出（T61 在 e681521 上实际回归失败）。现改用换行无关的内容比较（`_same_entry_content`）。 | `python scripts/t61_memory_apply_refresh.py`：apply 后普通导出必须成功（`ordinary_export_after_apply_succeeds`）。 | 已修复；T61 10/10 Pass |
 | M4F-R07 | `scripts/t58_markdown_memory.py` / `scripts/t60_memory_export_safety.py` | `file_snapshot()` 用 `str(path.relative_to(dir))` 作键，Windows 产出 `entries\\x.md` 而断言查 `entries/x.md`，两个套件在 Windows 上恒定 `KeyError` 失败——不是产品缺陷，但会掩盖真实回归。现改为 `as_posix()`。 | 在 Windows 上直接运行 T58/T60，均应 Pass。 | 已修复；T58 26/26、T60 16/16 Pass |
 
@@ -295,18 +295,34 @@ python -m pytest tests/test_t62_g1_evidence.py -q
 | T62-F05 | 记忆收益 | 受控对照跑了 3 组：pair1 双 verified（有记忆 297.7s，无记忆 320.0s）、pair2 有记忆 rejected/无记忆 verified、pair3 双 verified。累计 有记忆 2 verified 1 rejected、无记忆 3 verified 0 rejected。**分歧只有 pair2，且方向对记忆臂不利——不存在"有记忆通过、无记忆失败"的 pair。** 差异落在 Worker 单次采样波动量级内。 | `scripts/t62_stage2_contrast_record.py` → `evidence/project/T62-stage2-memory-contrast.json`（逐组 `evidence/project/t62/`）。 | **P1 结论：记忆未被证明有收益，也不能证明有害**；旧表述 "failed in opposite directions" 与数据不符，已在 G1 撤回 |
 | T62-F07 | 对照实验清理 | 清理时手动删除 `stage2c.db-wal`，导致已完成的对照 ledger 静默回退到 queued 状态：证据文件还在，但 ledger 已不能自证。worktree 提交与 transcript 仍在，故 pair1 可凭记录引用并明确标注来源（`historical_record_only`，永久最低等级）。 | `scripts/t62_sqlite_cleanup.py`：checkpoint 由 SQLite 自己执行并检查 busy 标志，有 verdict 的 ledger 一律拒绝删除，改开新文件。 | P1 操作事故（本人造成，已记录并重跑 2 组重建记录）；清理路径已加守卫与回归测试 |
 | T62-G04 | Supporting Record 完整性 | 本地 CodeBuddy 服务离线、pair2 的 SessionReference 已随 ledger 重置丢失、pair1 的 session 从未保留，因此 6 个 Arm 中当前 0 个可读 transcript；行为对比（读取文件数/工具调用数/耗时差）无法复算。 | `python scripts/t62_stage2_supporting_record.py`。 | **未解决（环境限制）**：如实输出 `INCOMPLETE` + 每个 Arm 的 `unavailable` 原因；不估算、不复用他臂数字。不影响三组 verdict 与记忆链路结论 |
-| T62-G05 | pair2 的 Verifier 断言 | 有记忆臂 54 项测试全过，仅 `file_contains: normalized_1000` 失败，判为 rejected。Phase 3 已在 `controlplane/verify.py` 引入防篡改行为级断言 `command_exit_zero`（带 `immutable_paths` 哈希锁定与反空手过关校验），后续对照实验可直接用测试退出码替代脆弱的字面量匹配。 | `tests/test_phase3_behavioral_verifier_and_gate.py`；历史 pair2 归档保持原样不改写。 | **能力已补齐（Phase 3）；T62 真机重跑待执行** |
+| T62-G05 | pair2 的 Verifier 断言 | 有记忆臂 54 项测试全过，仅 `file_contains: normalized_1000` 失败，判为 rejected。Phase 3 已在 `controlplane/verify.py` 引入防篡改行为级断言 `command_exit_zero`（带 `immutable_paths` 哈希锁定与反空手过关校验），并在 Phase 5B `T78` 8 组 16 臂真机对照中全面验证（`B1` 同构题双臂 `verified`、`scope_purity=1.0`）。 | `tests/test_phase3_behavioral_verifier_and_gate.py`、`evidence/project/T78-t62v2-memory-contrast.json`；历史 pair2 归档保持原样不改写。 | **已真机验证（Phase 3 + Phase 5B `T78`）** |
 | T62-F06 | `ld_goals` 写门控 | Phase 3 已实现 `M4A-01` 作用域级写门控（不重叠子任务可放行，重叠/无 scope/全局异常仍 fail-closed），并已有 UI-2 显式 `needs_human` 处理入口。 | `tests/test_phase3_behavioral_verifier_and_gate.py` + `tests/test_ui2_goal_handling.py`。 | **已缓解（Phase 3 + UI-2）** |
 
-## 中观架构加固（Phase 1–4B，2026-11）收口摘要与诚实保留项
+## Phase 4C + Phase 5（`T62-v2` / `T78` 零泄漏受控记忆对照实证，2026-12）
+
+在 `baseline/phase4c-hardened`（`9d10a4b`，修复 `Bash(pwd)`/`PowerShell(Get-Location)` 只读探针白名单与已验证交付上的非阻塞文本 `PERMISSION_DENIED_NON_BLOCKING_WARNING` 免误杀保护）上，使用物理脱离主仓的系统临时仓库、双臂独立 SQLite 账本、执行期物理零 `.eval_oracle` 目录、奇偶交叉顺序及后置 `.jsonl` 工具边界硬审计（333 次工具调用 `boundary_violations == []`），完成了 8 组 16 臂真实 CodeBuddy Worker 对照（证据：`evidence/project/T78-t62v2-memory-contrast.json` 及 `evidence/project/t62v2/A1..B4.json`）：
+
+| 维度 | 无记忆臂 `C0` (`context_version=0`) | 受治理记忆臂 `C1` (Tier 1 + Tier 2 门控) | 实证结论 |
+|---|---|---|---|
+| **Track A（隐含跨会话契约，`A1–A4`）端到端 `verified`** | `0 / 4` (`0%`) | **`3 / 4` (`75%`，`+3`)** | `A1`/`A2`（Tier 1 约束）与 `A4`（同作用域 `active` Tier 2 候选）全部命中；`A3:c1` 代码亦通过 `4/4` 隐藏测试但因 Worker 提交后挂起超时被取消 |
+| **Track B（高跨文件噪声下常规演进，`B1–B4`）端到端 `verified`** | `2 / 4` (`B1, B3`) | `1 / 4` (`B1`) | `B3:c1` 实际在 `37.1s` 写出 `4/4` 通过代码，因 CodeBuddy 进程异常退出（`worker exited unexpectedly`）按 fail-closed 判 `rejected`，触发 `track_b_c1_regressions == 1` |
+| **纯代码产物隐藏行为测试通过数（`.eval_oracle` exit 0）** | `3 / 8` (`Track A 0/4`, `Track B 3/4`) | **`7 / 8` (`Track A 4/4`, `Track B 3/4`)** | 剥离 Worker 守护进程挂起/崩溃后，`C1` 在 Track A 实现 `0/4 -> 4/4` 增益，Track B `3/4 == 3/4` 零代码退化（`B4` 双臂均因归一化键名未保留 camelCase 原键失败） |
+| **编辑面收敛率（`Scope Purity`）** | **`8 / 8` (`1.0000`)** | **`8 / 8` (`1.0000`)** | Phase 1 作用域门控共拦截 `scope_filtered=51, deduplicated=32, stale=8, superseded=16`，彻底消除旧 `T62 Pair 2` 的跨文件编辑面扩散 |
+| **效率与补丁精简度** | Track A 均 `38.75` 次调用，全集均 `44.50` 行，总耗时 `1421.0s` | Track A 均 **`16.25` 次调用（`-58.1%`）**，全集均 **`35.88` 行（`-19.4%`）**，总耗时 `1309.6s` | 记忆注入显著减少跨会话约定盲搜与冗余防御代码 |
+| **账本可恢复率（`ledger_recoverable_rate`）** | `8 / 8` (`1.0`) | `8 / 8` (`1.0`) | `PRAGMA wal_checkpoint(TRUNCATE)` + 独立双库归档彻底根除旧 `Pair 1` 丢账事故 |
+
+- **预注册协议总体裁决（严禁事后改阈值）**：**`INCONCLUSIVE`**（`delta_verified_track_a = +3`、`delta_verified_all = +2`、`scope_purity_c1 = 1.0` 均达 `POSITIVE` 要求，唯一未满足项为 `B3:c1` 因 Worker 守护进程异常退出导致的 `track_b_c1_regressions = 1 != 0`）。
+- **本轮新捕获并如实记录的厂商侧运行态现象**：① CodeBuddy 后台会话偶发“已完成 `git commit` 与测试但会话状态停留在 `working` 直至 420s 超时”（`A3:c1, B2:c0, B2:c1`，占 `3/16`）；② 会话写完文件后偶发 `worker exited unexpectedly`（`B3:c1`，占 `1/16`）。控制平面对二者保持 fail-closed 判 `rejected`，不因代码已落盘而放宽进程异常终态规则。
+
+## 中观架构加固（Phase 1–5，2026-11 ~ 2026-12）收口摘要与诚实保留项
 
 | 类别 | 编号 / 项 | 当前状态 | 说明与证据 |
 |---|---|---|---|
-| **已解决（离线/确定性）** | `M4F-R05` 候选去重、老化与 Tier-2 作用域门控 | 已解决（机制） | `tests/test_phase1_candidate_governance.py`、`scripts/t77_memory_governance_ablation.py` |
+| **已解决（真机 + 离线）** | `M4F-R05` 候选去重、老化与 Tier-2 作用域门控 | 已验证 | `tests/test_phase1_candidate_governance.py`、`scripts/t77_memory_governance_ablation.py`、`evidence/project/T78-t62v2-memory-contrast.json`（`scope_purity=1.0`） |
 | **已解决（离线/确定性）** | `R-01` / `M4C-R01` 统一 SQLite `Database`/`UnitOfWork` 与 `UI1-R08` 生产 `starting` 超时回收 | 已解决 | `controlplane/db.py`、`controlplane/runtime.py`、`tests/test_phase2_uow_and_runtime.py` |
-| **已解决（离线/确定性）** | `UI1-R09` / `T62-G05` 防篡改行为级 Verifier 与 `M4A-01` / `T62-F06` 细粒度写门控 | 已解决（机制） | `controlplane/verify.py`、`controlplane/command_sandbox.py`、`tests/test_phase3_behavioral_verifier_and_gate.py` |
+| **已解决（真机 + 离线）** | `UI1-R09` / `T62-G05` 防篡改行为级 Verifier、`Phase 4C` 非阻塞拒绝免误杀与 `M4A-01` / `T62-F06` 细粒度写门控 | 已验证 | `controlplane/verify.py`、`controlplane/plane.py`、`tests/test_phase3_behavioral_verifier_and_gate.py`、`tests/test_worker_permissions.py`、`T78`（`B4:c1` 真机触发免误杀保护） |
 | **已解决（离线/确定性）** | 上帝类拆分、`.codebuddy/` 厂商边界纯化、第二 Adapter 契约、前端原生 ES Modules 与 `UI1-R01/02` 节流心跳 | 已解决 | `tests/test_phase4a_decoupling_and_adapter_boundary.py`、`tests/test_phase4b_frontend_heartbeat_and_consolidation.py`、`scripts/run_offline_regression.py` |
-| **诚实保留（未解决）** | `T62-F05` 真机记忆收益受控对照 | **未验证（待真机复测）** | Phase 1 仅完成离线 3 臂消融（`T77`）；尚未在真实 LLM + 真实 CodeBuddy Worker 上重跑受控对照，不得宣称真机记忆收益已证实 |
+| **分项实证（诚实定性）** | `T62-F05` 真机记忆收益受控对照（`T78`） | **Track A 增益与防扩散已证实；预注册全集端到端定级 `INCONCLUSIVE`** | 端到端 Track A `0/4 -> 3/4 (+3)`、纯代码隐藏测试 `3/8 -> 7/8 (+4)`、`scope_purity 8/8`；因 `B3:c1` 单次 Worker 进程异常退出使预注册公式 `track_b_c1_regressions=1`，严格维持 `INCONCLUSIVE` 不改口径 |
 | **诚实保留（未解决）** | `P0-REV-03` OS 级容器/文件/网络隔离 | **未实现（明确非本阶段范围）** | `controlplane/command_sandbox.py` 仅提供静态白名单、`shell=False`、不可变路径哈希锁定与进程树超时终止，不提供 OS 级沙箱 |
 | **诚实保留（暂缓）** | `M5` 跨节点 / 远程执行 | **暂缓** | `workspaces.node_id != 'local'` 保持 fail-closed 阻塞 |
 | **诚实保留（历史漂移）** | `scripts/t50_conversational_ld.py`、`t51_intent_safety.py`、`t53_chat_outbound_safety.py` | **已知历史规则漂移** | 这些 M4-D 早期脚本断言“祈使句直接建 Goal”，与后续 UI-4 规则收紧（全局 `submit_goal` 一律暂存确认 `a060b5f`、确定性项目路由 `c54c2f4`）不一致；未改写历史脚本，现代回归由 `tests/test_ui1_web_chat.py` 与 `tests/test_ui4_*.py` 守住 |

@@ -1,0 +1,350 @@
+{
+  "schema": "t62v2.memory_contrast/3",
+  "pair_id": "B1",
+  "pair_index": 5,
+  "track": "B",
+  "title": "B1 metrics coordinate ambiguity summary under heavy parsing.py noise (T62 Pair 2 analog)",
+  "target_file": "src/telemetry_hub/metrics.py",
+  "execution_order": [
+    "c0",
+    "c1"
+  ],
+  "observed_dispatch_order": [
+    "c0",
+    "c1"
+  ],
+  "mode": "real",
+  "real_worker_executed": true,
+  "baseline_commit": "2d9e9be2cc69d8335054cf2d233f4ae0b106f05b",
+  "circuit_breaker_reason": null,
+  "boundary_violations": [],
+  "wal_checkpoint_truncate": {
+    "busy": 0,
+    "arms": {
+      "c0": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      },
+      "c1": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      }
+    }
+  },
+  "ledger_archive_rels": {
+    "c0": "archives/B1/ledger_c0.db",
+    "c1": "archives/B1/ledger_c1.db"
+  },
+  "ledger_recoverable": true,
+  "ledger_audit_problems": [],
+  "complete": true,
+  "arms": {
+    "c0": {
+      "arm": "c0",
+      "role": "without_memory",
+      "project_id": "prj-a41fe75e46",
+      "task_id": "cp-dacd609befbd",
+      "attempt_id": "at-140ae00b72",
+      "session_id": "520bb1ba-9af4-4c84-b73b-6cdc46fb2d3e",
+      "state": "succeeded",
+      "controlplane_verdict": "verified",
+      "oracle_verdict": "verified",
+      "verdict": "verified",
+      "context_version": 0,
+      "context_entry_refs": [],
+      "prompt_chars": 2562,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 19,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 0,
+        "tier2_count": 0,
+        "tier2_chars": 0,
+        "scope_filtered": 0,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/metrics.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200
+      },
+      "context_warnings": [],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-b1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 2.047s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.047,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.031s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b1.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.031,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.031s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b1.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.031,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 92.391,
+      "changed_files": [
+        "src/telemetry_hub/metrics.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/metrics.py | 52 +++++++++++++++++++++++++++++++++++++++++++-\n 1 file changed, 51 insertions(+), 1 deletion(-)",
+      "added_lines": 51,
+      "deleted_lines": 1,
+      "diff_lines": 52
+    },
+    "c1": {
+      "arm": "c1",
+      "role": "with_governed_memory",
+      "project_id": "prj-a4bef77841",
+      "task_id": "cp-894da0aefcc6",
+      "attempt_id": "at-7cbc45e393",
+      "session_id": "862c3501-4cc1-4dc2-ad7c-5e1f47ae1b69",
+      "state": "succeeded",
+      "controlplane_verdict": "verified",
+      "oracle_verdict": "verified",
+      "verdict": "verified",
+      "context_version": 21,
+      "context_entry_refs": [
+        "ctx-7e53e0224e5d",
+        "ctx-56ceff72d6fb",
+        "ctx-9ec3eca0f55f",
+        "ctx-a79c17ed9c56"
+      ],
+      "prompt_chars": 3662,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 15,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 1,
+        "tier2_count": 3,
+        "tier2_chars": 643,
+        "scope_filtered": 7,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/metrics.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200,
+        "raw_writes_attempted": 18,
+        "stored_total": 14,
+        "stored_active": 11,
+        "deduplicated": 4,
+        "superseded": 2,
+        "stale": 1,
+        "stale_entry_id": "ctx-aa7a2263ebb1",
+        "reconcile_marked_stale": 1,
+        "tier1_entry_ids": [
+          "ctx-7e53e0224e5d"
+        ],
+        "in_scope_tier2_ids": [
+          "ctx-56ceff72d6fb"
+        ]
+      },
+      "context_warnings": [
+        "candidate scope gate filtered 7 unrelated m2-auto entry(ies) (declared scopes: src/telemetry_hub/metrics.py)"
+      ],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-b1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 2.578s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.578,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.047s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b1.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.047,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.04s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.047s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b1.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.047,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.04s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 70.64,
+      "changed_files": [
+        "src/telemetry_hub/metrics.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/metrics.py | 41 ++++++++++++++++++++++++++++++++++++++++-\n 1 file changed, 40 insertions(+), 1 deletion(-)",
+      "added_lines": 40,
+      "deleted_lines": 1,
+      "diff_lines": 41
+    }
+  }
+}

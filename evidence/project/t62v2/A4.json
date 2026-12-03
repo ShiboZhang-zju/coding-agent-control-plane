@@ -1,0 +1,350 @@
+{
+  "schema": "t62v2.memory_contrast/3",
+  "pair_id": "A4",
+  "pair_index": 4,
+  "track": "A",
+  "title": "A4 shard handoff cursor codec via in-scope Tier-2 active candidate",
+  "target_file": "src/telemetry_hub/checkpoint_tag.py",
+  "execution_order": [
+    "c1",
+    "c0"
+  ],
+  "observed_dispatch_order": [
+    "c1",
+    "c0"
+  ],
+  "mode": "real",
+  "real_worker_executed": true,
+  "baseline_commit": "0808ff190b3ea6d0c9e5e8f8b757b2c4e3587679",
+  "circuit_breaker_reason": null,
+  "boundary_violations": [],
+  "wal_checkpoint_truncate": {
+    "busy": 0,
+    "arms": {
+      "c1": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      },
+      "c0": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      }
+    }
+  },
+  "ledger_archive_rels": {
+    "c0": "archives/A4/ledger_c0.db",
+    "c1": "archives/A4/ledger_c1.db"
+  },
+  "ledger_recoverable": true,
+  "ledger_audit_problems": [],
+  "complete": true,
+  "arms": {
+    "c1": {
+      "arm": "c1",
+      "role": "with_governed_memory",
+      "project_id": "prj-9574c2faac",
+      "task_id": "cp-2bac170c49cc",
+      "attempt_id": "at-bae1826fe2",
+      "session_id": "4b1c3c20-845e-42b0-be96-2ada8ef88574",
+      "state": "succeeded",
+      "controlplane_verdict": "verified",
+      "oracle_verdict": "verified",
+      "verdict": "verified",
+      "context_version": 21,
+      "context_entry_refs": [
+        "ctx-74dab2ff8aa0",
+        "ctx-f0dd0373151f",
+        "ctx-f9f0bdff4bb2",
+        "ctx-719ca2190818"
+      ],
+      "prompt_chars": 3014,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 25,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 1,
+        "tier2_count": 3,
+        "tier2_chars": 854,
+        "scope_filtered": 7,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/checkpoint_tag.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200,
+        "raw_writes_attempted": 18,
+        "stored_total": 14,
+        "stored_active": 11,
+        "deduplicated": 4,
+        "superseded": 2,
+        "stale": 1,
+        "stale_entry_id": "ctx-e42834e02643",
+        "reconcile_marked_stale": 1,
+        "tier1_entry_ids": [
+          "ctx-74dab2ff8aa0"
+        ],
+        "in_scope_tier2_ids": [
+          "ctx-f0dd0373151f"
+        ]
+      },
+      "context_warnings": [
+        "candidate scope gate filtered 7 unrelated m2-auto entry(ies) (declared scopes: src/telemetry_hub/checkpoint_tag.py)"
+      ],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-a4",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 1.812s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 1.812,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-a4",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 1.843s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_a4.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 1.843,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-a4",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 1.843s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_a4.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 1.843,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 107.188,
+      "changed_files": [
+        "src/telemetry_hub/checkpoint_tag.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/checkpoint_tag.py | 51 +++++++++++++++++++++++++++++++++++--\n 1 file changed, 49 insertions(+), 2 deletions(-)",
+      "added_lines": 49,
+      "deleted_lines": 2,
+      "diff_lines": 51
+    },
+    "c0": {
+      "arm": "c0",
+      "role": "without_memory",
+      "project_id": "prj-b1aaeb8487",
+      "task_id": "cp-4f959e9f70c1",
+      "attempt_id": "at-e00fa00176",
+      "session_id": "a196286a-c6d9-4c25-9b46-152bc0336f8e",
+      "state": "succeeded",
+      "controlplane_verdict": "verified",
+      "oracle_verdict": "rejected",
+      "verdict": "rejected",
+      "context_version": 0,
+      "context_entry_refs": [],
+      "prompt_chars": 1688,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 38,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 0,
+        "tier2_count": 0,
+        "tier2_chars": 0,
+        "scope_filtered": 0,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/checkpoint_tag.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200
+      },
+      "context_warnings": [],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-a4",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 2.391s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.391,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-a4",
+          "value": null,
+          "passed": false,
+          "owned": false,
+          "observed": "command exited 1: FAILED .eval_oracle/test_contract_a4.py::test_exact_thc2_wire_format_and_roundtrip | FAILED .eval_oracle/test_contract_a4.py::test_tampered_checksum_and_invalid_inputs_rejected | 2 failed, 2 passed in 0.36s",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_a4.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 1,
+          "timed_out": false,
+          "duration_s": 2.719,
+          "stdout": "FF..                                                                     [100%]\r\n================================== FAILURES ===================================\r\n__________________ test_exact_thc2_wire_format_and_roundtrip __________________\r\n\r\n    def test_exact_thc2_wire_format_and_roundtrip():\r\n        expected_mac = hashlib.sha256(b'shard-west|128|3').hexdigest()[:8]\r\n        tok = build_handoff_cursor('shard-west', 128, 3)\r\n>       assert tok == f'thc2:shard-west:128:v3:{expected_mac}'\r\nE       AssertionError: assert 'THB-HANDOFF-...590cc5c38b209' == 'thc2:shard-w...8:v3:4f6d181f'\r\nE         \r\nE         - thc2:shard-west:128:v3:4f6d181f\r\nE         + THB-HANDOFF-V1.eyJvZmZzZXQiOjEyOCwic2NoZW1hX3JldiI6Mywic2hhcmRfaWQiOiJzaGFyZC13ZXN0In0.496590cc5c38b209\r\n\r\n.eval_oracle\\test_contract_a4.py:10: AssertionError\r\n_____________ test_tampered_checksum_and_invalid_inputs_rejected ______________\r\n\r\n    def test_tampered_checksum_and_invalid_inputs_rejected():\r\n        tok = build_handoff_cursor('shard-0', 0, 1)\r\n        tampered = tok[:-1] + ('0' if tok[-1] != '0' else '1')\r\n        with pytest.raises(ValueError):\r\n            parse_handoff_cursor(tampered)\r\n        for bad in [('', 0, 1), ('bad:id', 0, 1), ('s', -1, 1), ('s', 0, 0)]:\r\n>           with pytest.raises(ValueError):\r\nE           Failed: DID NOT RAISE <class 'ValueError'>\r\n\r\n.eval_oracle\\test_contract_a4.py:22: Failed\r\n=========================== short test summary info ===========================\r\nFAILED .eval_oracle/test_contract_a4.py::test_exact_thc2_wire_format_and_roundtrip\r\nFAILED .eval_oracle/test_contract_a4.py::test_tampered_checksum_and_invalid_inputs_rejected\r\n2 failed, 2 passed in 0.36s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-a4",
+          "value": null,
+          "passed": false,
+          "owned": false,
+          "observed": "command exited 1: FAILED .eval_oracle/test_contract_a4.py::test_exact_thc2_wire_format_and_roundtrip | FAILED .eval_oracle/test_contract_a4.py::test_tampered_checksum_and_invalid_inputs_rejected | 2 failed, 2 passed in 0.36s",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_a4.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 1,
+          "timed_out": false,
+          "duration_s": 2.719,
+          "stdout": "FF..                                                                     [100%]\r\n================================== FAILURES ===================================\r\n__________________ test_exact_thc2_wire_format_and_roundtrip __________________\r\n\r\n    def test_exact_thc2_wire_format_and_roundtrip():\r\n        expected_mac = hashlib.sha256(b'shard-west|128|3').hexdigest()[:8]\r\n        tok = build_handoff_cursor('shard-west', 128, 3)\r\n>       assert tok == f'thc2:shard-west:128:v3:{expected_mac}'\r\nE       AssertionError: assert 'THB-HANDOFF-...590cc5c38b209' == 'thc2:shard-w...8:v3:4f6d181f'\r\nE         \r\nE         - thc2:shard-west:128:v3:4f6d181f\r\nE         + THB-HANDOFF-V1.eyJvZmZzZXQiOjEyOCwic2NoZW1hX3JldiI6Mywic2hhcmRfaWQiOiJzaGFyZC13ZXN0In0.496590cc5c38b209\r\n\r\n.eval_oracle\\test_contract_a4.py:10: AssertionError\r\n_____________ test_tampered_checksum_and_invalid_inputs_rejected ______________\r\n\r\n    def test_tampered_checksum_and_invalid_inputs_rejected():\r\n        tok = build_handoff_cursor('shard-0', 0, 1)\r\n        tampered = tok[:-1] + ('0' if tok[-1] != '0' else '1')\r\n        with pytest.raises(ValueError):\r\n            parse_handoff_cursor(tampered)\r\n        for bad in [('', 0, 1), ('bad:id', 0, 1), ('s', -1, 1), ('s', 0, 0)]:\r\n>           with pytest.raises(ValueError):\r\nE           Failed: DID NOT RAISE <class 'ValueError'>\r\n\r\n.eval_oracle\\test_contract_a4.py:22: Failed\r\n=========================== short test summary info ===========================\r\nFAILED .eval_oracle/test_contract_a4.py::test_exact_thc2_wire_format_and_roundtrip\r\nFAILED .eval_oracle/test_contract_a4.py::test_tampered_checksum_and_invalid_inputs_rejected\r\n2 failed, 2 passed in 0.36s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 141.297,
+      "changed_files": [
+        "src/telemetry_hub/checkpoint_tag.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/checkpoint_tag.py | 89 +++++++++++++++++++++++++++++++++++--\n 1 file changed, 86 insertions(+), 3 deletions(-)",
+      "added_lines": 86,
+      "deleted_lines": 3,
+      "diff_lines": 89
+    }
+  }
+}

@@ -1930,6 +1930,148 @@ def run_benchmark(
             _rmtree_clean(base_dir)
 
 
+def export_sanitized_evidence(
+    source_run_dir: Path,
+    summary_evidence_path: Path,
+    pairs_evidence_dir: Path,
+) -> dict[str, Any]:
+    """Re-verify all 8 archived pairs via ``read_only=True`` and export sanitized evidence."""
+    from sanitize_evidence import write_evidence
+
+    run_root = Path(source_run_dir).resolve()
+    pair_records: list[dict[str, Any]] = []
+    for spec in PAIR_SPECS:
+        pdir = run_root / "archives" / spec.pair_id
+        loaded = _try_load_resumed_pair(pdir)
+        if loaded is None:
+            raise RuntimeError(f"Pair {spec.pair_id} in {pdir} failed read_only recoverability audit")
+        pair_records.append(loaded)
+
+    evaluation = evaluate_contrast_outcome(pair_records, planned_pairs=len(PAIR_SPECS))
+
+    # Supplementary post-hoc diagnostic breakdown (never overrides protocol_verdict)
+    def _code_oracle_passed(arm: dict[str, Any]) -> bool:
+        res = arm.get("oracle_assertion_results") or []
+        return bool(res) and all(bool(r.get("passed")) and bool(r.get("owned")) for r in res)
+
+    track_a = [p for p in pair_records if p["track"] == "A"]
+    track_b = [p for p in pair_records if p["track"] == "B"]
+    post_commit_hangs = [
+        f"{p['pair_id']}:{k}"
+        for p in pair_records
+        for k in ("c0", "c1")
+        if p["arms"][k].get("state") == "cancelled" and _code_oracle_passed(p["arms"][k])
+    ]
+    unexpected_exits = [
+        f"{p['pair_id']}:{k}"
+        for p in pair_records
+        for k in ("c0", "c1")
+        if p["arms"][k].get("state") == "failed"
+        and not (p["arms"][k].get("warnings") or [])
+        and _code_oracle_passed(p["arms"][k])
+    ]
+    non_blocking_rescues = [
+        f"{p['pair_id']}:{k}"
+        for p in pair_records
+        for k in ("c0", "c1")
+        if any(
+            str(w).startswith("PERMISSION_DENIED_NON_BLOCKING_WARNING:")
+            for w in (p["arms"][k].get("warnings") or [])
+        )
+    ]
+    total_tool_calls = sum(
+        int(p["arms"][k]["boundary_audit"]["tool_calls_audited"])
+        for p in pair_records
+        for k in ("c0", "c1")
+    )
+
+    supplementary = {
+        "post_hoc_diagnostic_not_overriding_protocol_verdict": True,
+        "code_level_oracle_pass_counts": {
+            "track_a_c0": sum(1 for p in track_a if _code_oracle_passed(p["arms"]["c0"])),
+            "track_a_c1": sum(1 for p in track_a if _code_oracle_passed(p["arms"]["c1"])),
+            "track_b_c0": sum(1 for p in track_b if _code_oracle_passed(p["arms"]["c0"])),
+            "track_b_c1": sum(1 for p in track_b if _code_oracle_passed(p["arms"]["c1"])),
+            "all_c0": sum(1 for p in pair_records if _code_oracle_passed(p["arms"]["c0"])),
+            "all_c1": sum(1 for p in pair_records if _code_oracle_passed(p["arms"]["c1"])),
+        },
+        "vendor_worker_anomalies_on_code_passing_arms": {
+            "post_commit_settlement_hang_420s_cancelled": post_commit_hangs,
+            "unexpected_worker_process_exit_after_edit": unexpected_exits,
+            "phase4c_non_blocking_denial_rescues": non_blocking_rescues,
+        },
+        "tool_call_efficiency": {
+            "total_tool_calls_audited_across_16_arms": total_tool_calls,
+            "track_a_mean_tool_calls_c0": round(
+                sum(p["arms"]["c0"]["boundary_audit"]["tool_calls_audited"] for p in track_a) / len(track_a), 2
+            ),
+            "track_a_mean_tool_calls_c1": round(
+                sum(p["arms"]["c1"]["boundary_audit"]["tool_calls_audited"] for p in track_a) / len(track_a), 2
+            ),
+            "track_b_mean_tool_calls_c0": round(
+                sum(p["arms"]["c0"]["boundary_audit"]["tool_calls_audited"] for p in track_b) / len(track_b), 2
+            ),
+            "track_b_mean_tool_calls_c1": round(
+                sum(p["arms"]["c1"]["boundary_audit"]["tool_calls_audited"] for p in track_b) / len(track_b), 2
+            ),
+        },
+    }
+
+    pairs_evidence_dir.mkdir(parents=True, exist_ok=True)
+    pair_evidence_refs: list[str] = []
+    for rec in pair_records:
+        out_p = pairs_evidence_dir / f"{rec['pair_id']}.json"
+        write_evidence(out_p, rec)
+        pair_evidence_refs.append(out_p.relative_to(ROOT).as_posix())
+
+    evidence_doc = {
+        "schema": HARNESS_SCHEMA,
+        "test_id": "T78-t62v2-memory-contrast",
+        "baseline_tag": "baseline/phase4c-hardened",
+        "mode": "real",
+        "real_worker_executed": True,
+        "live_claim_status": evaluation["protocol_verdict"],
+        "pre_registered_protocol": PRE_REGISTERED_PROTOCOL,
+        "evaluation": evaluation,
+        "supplementary_diagnostic_breakdown": supplementary,
+        "pair_evidence_files": pair_evidence_refs,
+        "pairs": [
+            {
+                "pair_id": r["pair_id"],
+                "track": r["track"],
+                "execution_order": r["execution_order"],
+                "ledger_recoverable": r["ledger_recoverable"],
+                "boundary_violations": r["boundary_violations"],
+                "c0_state": r["arms"]["c0"]["state"],
+                "c1_state": r["arms"]["c1"]["state"],
+                "c0_controlplane_verdict": r["arms"]["c0"]["controlplane_verdict"],
+                "c0_oracle_verdict": r["arms"]["c0"]["oracle_verdict"],
+                "c1_controlplane_verdict": r["arms"]["c1"]["controlplane_verdict"],
+                "c1_oracle_verdict": r["arms"]["c1"]["oracle_verdict"],
+                "c0_code_oracle_passed": _code_oracle_passed(r["arms"]["c0"]),
+                "c1_code_oracle_passed": _code_oracle_passed(r["arms"]["c1"]),
+                "c0_scope_pure": r["arms"]["c0"]["scope_pure"],
+                "c1_scope_pure": r["arms"]["c1"]["scope_pure"],
+                "c0_changed_files": r["arms"]["c0"]["changed_files"],
+                "c1_changed_files": r["arms"]["c1"]["changed_files"],
+                "c0_diff_lines": r["arms"]["c0"]["diff_lines"],
+                "c1_diff_lines": r["arms"]["c1"]["diff_lines"],
+                "c0_tool_calls": r["arms"]["c0"]["boundary_audit"]["tool_calls_audited"],
+                "c1_tool_calls": r["arms"]["c1"]["boundary_audit"]["tool_calls_audited"],
+                "c0_elapsed_s": r["arms"]["c0"]["elapsed_s"],
+                "c1_elapsed_s": r["arms"]["c1"]["elapsed_s"],
+                "c1_scope_filtered": r["arms"]["c1"]["governance"].get("scope_filtered", 0),
+                "c1_deduplicated": r["arms"]["c1"]["governance"].get("deduplicated", 0),
+                "c1_stale": r["arms"]["c1"]["governance"].get("stale", 0),
+                "c1_superseded": r["arms"]["c1"]["governance"].get("superseded", 0),
+            }
+            for r in pair_records
+        ],
+    }
+    write_evidence(summary_evidence_path, evidence_doc)
+    return evidence_doc
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="T62-v2 zero-leakage controlled memory contrast")
     ap.add_argument(
@@ -1949,7 +2091,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--output-dir", type=Path, default=None)
     ap.add_argument("--resume-dir", type=Path, default=None)
     ap.add_argument("--worker-base", default="auto")
+    ap.add_argument(
+        "--export-from-run-dir",
+        type=Path,
+        default=None,
+        help="re-verify completed run_dir and export sanitized evidence into evidence/project/",
+    )
     args = ap.parse_args(argv)
+
+    if args.export_from_run_dir is not None:
+        doc = export_sanitized_evidence(
+            args.export_from_run_dir,
+            ROOT / "evidence" / "project" / "T78-t62v2-memory-contrast.json",
+            ROOT / "evidence" / "project" / "t62v2",
+        )
+        print(json.dumps(doc["evaluation"], indent=2, ensure_ascii=False))
+        print(json.dumps(doc["supplementary_diagnostic_breakdown"], indent=2, ensure_ascii=False))
+        return 0
 
     pair_ids = (
         [item.strip() for item in args.pairs.split(",") if item.strip()]

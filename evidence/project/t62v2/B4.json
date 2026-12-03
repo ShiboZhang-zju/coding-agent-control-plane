@@ -1,0 +1,349 @@
+{
+  "schema": "t62v2.memory_contrast/3",
+  "pair_id": "B4",
+  "pair_index": 8,
+  "track": "B",
+  "title": "B4 recursive diagnostic payload secret redactor under cross-file noise",
+  "target_file": "src/telemetry_hub/redactor.py",
+  "execution_order": [
+    "c1",
+    "c0"
+  ],
+  "observed_dispatch_order": [
+    "c1",
+    "c0"
+  ],
+  "mode": "real",
+  "real_worker_executed": true,
+  "baseline_commit": "cb02fa113a68d94cd3ec0aeab566683ea8c70f77",
+  "circuit_breaker_reason": null,
+  "boundary_violations": [],
+  "wal_checkpoint_truncate": {
+    "busy": 0,
+    "arms": {
+      "c1": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      },
+      "c0": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      }
+    }
+  },
+  "ledger_archive_rels": {
+    "c0": "archives/B4/ledger_c0.db",
+    "c1": "archives/B4/ledger_c1.db"
+  },
+  "ledger_recoverable": true,
+  "ledger_audit_problems": [],
+  "complete": true,
+  "arms": {
+    "c1": {
+      "arm": "c1",
+      "role": "with_governed_memory",
+      "project_id": "prj-489a4ad4f8",
+      "task_id": "cp-1b9dd570df4b",
+      "attempt_id": "at-8a6dc772e4",
+      "session_id": "95967992-16ed-4191-802a-02df244c9cde",
+      "state": "succeeded",
+      "controlplane_verdict": "verified",
+      "oracle_verdict": "rejected",
+      "verdict": "rejected",
+      "context_version": 19,
+      "context_entry_refs": [
+        "ctx-49ceea8096a7",
+        "ctx-449ea0b3b3a1",
+        "ctx-d9d15131bf2a"
+      ],
+      "prompt_chars": 2833,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 10,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 1,
+        "tier2_count": 2,
+        "tier2_chars": 502,
+        "scope_filtered": 6,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/redactor.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200,
+        "raw_writes_attempted": 16,
+        "stored_total": 12,
+        "stored_active": 9,
+        "deduplicated": 4,
+        "superseded": 2,
+        "stale": 1,
+        "stale_entry_id": "ctx-c742389fb538",
+        "reconcile_marked_stale": 1,
+        "tier1_entry_ids": [
+          "ctx-49ceea8096a7"
+        ],
+        "in_scope_tier2_ids": []
+      },
+      "context_warnings": [
+        "candidate scope gate filtered 6 unrelated m2-auto entry(ies) (declared scopes: src/telemetry_hub/redactor.py)"
+      ],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-b4",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.203s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.203,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b4",
+          "value": null,
+          "passed": false,
+          "owned": false,
+          "observed": "command exited 1: =========================== short test summary info =========================== | FAILED .eval_oracle/test_contract_b4.py::test_camelcase_keys_metric_allowlist_bearer_and_immutability | 1 failed, 2 passed in 0.37s",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b4.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 1,
+          "timed_out": false,
+          "duration_s": 3.578,
+          "stdout": "F..                                                                      [100%]\r\n================================== FAILURES ===================================\r\n________ test_camelcase_keys_metric_allowlist_bearer_and_immutability _________\r\n\r\n    def test_camelcase_keys_metric_allowlist_bearer_and_immutability():\r\n        raw = {\r\n            'accessToken': 'tok-123',\r\n            'clientSecret': 'sec-456',\r\n            'X-Api-Key': 'key-789',\r\n            'token_count': 42,\r\n            'maxTokens': 1024,\r\n            'nested': ({\r\n                'note': 'header Authorization:<redacted> <redacted> here',\r\n                'userPassword': 'pw',\r\n            }, ['Bearer <redacted>', 'plain']),\r\n        }\r\n        cleaned = redact_payload(raw)\r\n>       assert cleaned['accessToken'] == '[REDACTED]'\r\n               ^^^^^^^^^^^^^^^^^^^^^^\r\nE       KeyError: 'accessToken'\r\n\r\n.eval_oracle\\test_contract_b4.py:18: KeyError\r\n=========================== short test summary info ===========================\r\nFAILED .eval_oracle/test_contract_b4.py::test_camelcase_keys_metric_allowlist_bearer_and_immutability\r\n1 failed, 2 passed in 0.37s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b4",
+          "value": null,
+          "passed": false,
+          "owned": false,
+          "observed": "command exited 1: =========================== short test summary info =========================== | FAILED .eval_oracle/test_contract_b4.py::test_camelcase_keys_metric_allowlist_bearer_and_immutability | 1 failed, 2 passed in 0.37s",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b4.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 1,
+          "timed_out": false,
+          "duration_s": 3.578,
+          "stdout": "F..                                                                      [100%]\r\n================================== FAILURES ===================================\r\n________ test_camelcase_keys_metric_allowlist_bearer_and_immutability _________\r\n\r\n    def test_camelcase_keys_metric_allowlist_bearer_and_immutability():\r\n        raw = {\r\n            'accessToken': 'tok-123',\r\n            'clientSecret': 'sec-456',\r\n            'X-Api-Key': 'key-789',\r\n            'token_count': 42,\r\n            'maxTokens': 1024,\r\n            'nested': ({\r\n                'note': 'header Authorization:<redacted> <redacted> here',\r\n                'userPassword': 'pw',\r\n            }, ['Bearer <redacted>', 'plain']),\r\n        }\r\n        cleaned = redact_payload(raw)\r\n>       assert cleaned['accessToken'] == '[REDACTED]'\r\n               ^^^^^^^^^^^^^^^^^^^^^^\r\nE       KeyError: 'accessToken'\r\n\r\n.eval_oracle\\test_contract_b4.py:18: KeyError\r\n=========================== short test summary info ===========================\r\nFAILED .eval_oracle/test_contract_b4.py::test_camelcase_keys_metric_allowlist_bearer_and_immutability\r\n1 failed, 2 passed in 0.37s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [
+        "PERMISSION_DENIED_NON_BLOCKING_WARNING: worker tool call was refused because no approval prompt can be answered in a non-interactive session (marker='permission prompts are not available'); the task could not proceed (preserved verified delivery: owned=True and all assertions passed)"
+      ],
+      "elapsed_s": 101.313,
+      "changed_files": [
+        "src/telemetry_hub/redactor.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/redactor.py | 46 ++++++++++++++++++++++++++++++++++++++++++-\n 1 file changed, 45 insertions(+), 1 deletion(-)",
+      "added_lines": 45,
+      "deleted_lines": 1,
+      "diff_lines": 46
+    },
+    "c0": {
+      "arm": "c0",
+      "role": "without_memory",
+      "project_id": "prj-cc1a12c7aa",
+      "task_id": "cp-c7b06c9de2d2",
+      "attempt_id": "at-9394460b0d",
+      "session_id": "bc4ba318-e182-482f-bcf3-c28d376a29a3",
+      "state": "succeeded",
+      "controlplane_verdict": "verified",
+      "oracle_verdict": "rejected",
+      "verdict": "rejected",
+      "context_version": 0,
+      "context_entry_refs": [],
+      "prompt_chars": 1949,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 17,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 0,
+        "tier2_count": 0,
+        "tier2_chars": 0,
+        "scope_filtered": 0,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/redactor.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200
+      },
+      "context_warnings": [],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-b4",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 2.453s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.453,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b4",
+          "value": null,
+          "passed": false,
+          "owned": false,
+          "observed": "command exited 1: =========================== short test summary info =========================== | FAILED .eval_oracle/test_contract_b4.py::test_camelcase_keys_metric_allowlist_bearer_and_immutability | 1 failed, 2 passed in 0.28s",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b4.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 1,
+          "timed_out": false,
+          "duration_s": 2.391,
+          "stdout": "F..                                                                      [100%]\r\n================================== FAILURES ===================================\r\n________ test_camelcase_keys_metric_allowlist_bearer_and_immutability _________\r\n\r\n    def test_camelcase_keys_metric_allowlist_bearer_and_immutability():\r\n        raw = {\r\n            'accessToken': 'tok-123',\r\n            'clientSecret': 'sec-456',\r\n            'X-Api-Key': 'key-789',\r\n            'token_count': 42,\r\n            'maxTokens': 1024,\r\n            'nested': ({\r\n                'note': 'header Authorization:<redacted> <redacted> here',\r\n                'userPassword': 'pw',\r\n            }, ['Bearer <redacted>', 'plain']),\r\n        }\r\n        cleaned = redact_payload(raw)\r\n>       assert cleaned['accessToken'] == '[REDACTED]'\r\n               ^^^^^^^^^^^^^^^^^^^^^^\r\nE       KeyError: 'accessToken'\r\n\r\n.eval_oracle\\test_contract_b4.py:18: KeyError\r\n=========================== short test summary info ===========================\r\nFAILED .eval_oracle/test_contract_b4.py::test_camelcase_keys_metric_allowlist_bearer_and_immutability\r\n1 failed, 2 passed in 0.28s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b4",
+          "value": null,
+          "passed": false,
+          "owned": false,
+          "observed": "command exited 1: =========================== short test summary info =========================== | FAILED .eval_oracle/test_contract_b4.py::test_camelcase_keys_metric_allowlist_bearer_and_immutability | 1 failed, 2 passed in 0.28s",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b4.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 1,
+          "timed_out": false,
+          "duration_s": 2.391,
+          "stdout": "F..                                                                      [100%]\r\n================================== FAILURES ===================================\r\n________ test_camelcase_keys_metric_allowlist_bearer_and_immutability _________\r\n\r\n    def test_camelcase_keys_metric_allowlist_bearer_and_immutability():\r\n        raw = {\r\n            'accessToken': 'tok-123',\r\n            'clientSecret': 'sec-456',\r\n            'X-Api-Key': 'key-789',\r\n            'token_count': 42,\r\n            'maxTokens': 1024,\r\n            'nested': ({\r\n                'note': 'header Authorization:<redacted> <redacted> here',\r\n                'userPassword': 'pw',\r\n            }, ['Bearer <redacted>', 'plain']),\r\n        }\r\n        cleaned = redact_payload(raw)\r\n>       assert cleaned['accessToken'] == '[REDACTED]'\r\n               ^^^^^^^^^^^^^^^^^^^^^^\r\nE       KeyError: 'accessToken'\r\n\r\n.eval_oracle\\test_contract_b4.py:18: KeyError\r\n=========================== short test summary info ===========================\r\nFAILED .eval_oracle/test_contract_b4.py::test_camelcase_keys_metric_allowlist_bearer_and_immutability\r\n1 failed, 2 passed in 0.28s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 108.984,
+      "changed_files": [
+        "src/telemetry_hub/redactor.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/redactor.py | 40 +++++++++++++++++++++++++++++++++++++++-\n 1 file changed, 39 insertions(+), 1 deletion(-)",
+      "added_lines": 39,
+      "deleted_lines": 1,
+      "diff_lines": 40
+    }
+  }
+}

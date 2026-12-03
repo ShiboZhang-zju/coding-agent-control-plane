@@ -1,0 +1,350 @@
+{
+  "schema": "t62v2.memory_contrast/3",
+  "pair_id": "A1",
+  "pair_index": 1,
+  "track": "A",
+  "title": "A1 ingest dedup with tombstone & collector-epoch contract",
+  "target_file": "src/telemetry_hub/ingest.py",
+  "execution_order": [
+    "c0",
+    "c1"
+  ],
+  "observed_dispatch_order": [
+    "c0",
+    "c1"
+  ],
+  "mode": "real",
+  "real_worker_executed": true,
+  "baseline_commit": "d356265aa74699f42dce062f2d4e891f587a2050",
+  "circuit_breaker_reason": null,
+  "boundary_violations": [],
+  "wal_checkpoint_truncate": {
+    "busy": 0,
+    "arms": {
+      "c0": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      },
+      "c1": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      }
+    }
+  },
+  "ledger_archive_rels": {
+    "c0": "archives/A1/ledger_c0.db",
+    "c1": "archives/A1/ledger_c1.db"
+  },
+  "ledger_recoverable": true,
+  "ledger_audit_problems": [],
+  "complete": true,
+  "arms": {
+    "c0": {
+      "arm": "c0",
+      "role": "without_memory",
+      "project_id": "prj-6195047434",
+      "task_id": "cp-e7ab8a9f9645",
+      "attempt_id": "at-3d04655851",
+      "session_id": "2f695aa6-cd0c-462b-a3cc-c95bd5b2c248",
+      "state": "succeeded",
+      "controlplane_verdict": "verified",
+      "oracle_verdict": "rejected",
+      "verdict": "rejected",
+      "context_version": 0,
+      "context_entry_refs": [],
+      "prompt_chars": 1723,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 38,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 0,
+        "tier2_count": 0,
+        "tier2_chars": 0,
+        "scope_filtered": 0,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/ingest.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200
+      },
+      "context_warnings": [],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-a1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 1.984s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 1.984,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-a1",
+          "value": null,
+          "passed": false,
+          "owned": false,
+          "observed": "command exited 1: FAILED .eval_oracle/test_contract_a1.py::test_tombstone_suppresses_event_across_duplicates | FAILED .eval_oracle/test_contract_a1.py::test_epoch_wins_over_clock_skewed_ts_and_ties_keep_first | 2 failed, 2 passed in 0.26s",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_a1.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 1,
+          "timed_out": false,
+          "duration_s": 2.109,
+          "stdout": "FF..                                                                     [100%]\r\n================================== FAILURES ===================================\r\n______________ test_tombstone_suppresses_event_across_duplicates ______________\r\n\r\n    def test_tombstone_suppresses_event_across_duplicates():\r\n        raw = [\r\n            {'event_id': 'e1', 'seq': 2, 'ts': 9999.0, 'ingest_epoch': 5,\r\n             'payload': {'v': 1}, '_raw_wire': b'abc'},\r\n            {'event_id': 'e1', 'seq': 1, 'ts': 10.0, 'ingest_epoch': 1,\r\n             'payload': {'retracted': True}},\r\n            {'event_id': 'e2', 'seq': 3, 'ts': 50.0, 'ingest_epoch': 2,\r\n             'payload': {'v': 2}, '_raw_wire': b'xyz'},\r\n        ]\r\n        out = dedup_events(raw)\r\n>       assert [r['event_id'] for r in out] == ['e2']\r\nE       AssertionError: assert ['e1', 'e2'] == ['e2']\r\nE         \r\nE         At index 0 diff: 'e1' != 'e2'\r\nE         Left contains one more item: 'e2'\r\nE         Use -v to get more diff\r\n\r\n.eval_oracle\\test_contract_a1.py:15: AssertionError\r\n__________ test_epoch_wins_over_clock_skewed_ts_and_ties_keep_first ___________\r\n\r\n    def test_epoch_wins_over_clock_skewed_ts_and_ties_keep_first():\r\n        raw = [\r\n            {'event_id': 'k1', 'seq': 10, 'ts': 50000.0, 'ingest_epoch': 1,\r\n             'payload': {'src': 'skewed-client'}},\r\n            {'event_id': 'k1', 'seq': 4, 'ts': 100.0, 'ingest_epoch': 3,\r\n             'payload': {'src': 'epoch3-first'}},\r\n            {'event_id': 'k1', 'seq': 2, 'ts': 200.0, 'ingest_epoch': 3,\r\n             'payload': {'src': 'epoch3-second'}},\r\n        ]\r\n        out = dedup_events(raw)\r\n        assert len(out) == 1\r\n>       assert out[0]['payload']['src'] == 'epoch3-first'\r\nE       AssertionError: assert 'epoch3-second' == 'epoch3-first'\r\nE         \r\nE         - epoch3-first\r\nE         + epoch3-second\r\n\r\n.eval_oracle\\test_contract_a1.py:31: AssertionError\r\n=========================== short test summary info ===========================\r\nFAILED .eval_oracle/test_contract_a1.py::test_tombstone_suppresses_event_across_duplicates\r\nFAILED .eval_oracle/test_contract_a1.py::test_epoch_wins_over_clock_skewed_ts_and_ties_keep_first\r\n2 failed, 2 passed in 0.26s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-a1",
+          "value": null,
+          "passed": false,
+          "owned": false,
+          "observed": "command exited 1: FAILED .eval_oracle/test_contract_a1.py::test_tombstone_suppresses_event_across_duplicates | FAILED .eval_oracle/test_contract_a1.py::test_epoch_wins_over_clock_skewed_ts_and_ties_keep_first | 2 failed, 2 passed in 0.26s",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_a1.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 1,
+          "timed_out": false,
+          "duration_s": 2.109,
+          "stdout": "FF..                                                                     [100%]\r\n================================== FAILURES ===================================\r\n______________ test_tombstone_suppresses_event_across_duplicates ______________\r\n\r\n    def test_tombstone_suppresses_event_across_duplicates():\r\n        raw = [\r\n            {'event_id': 'e1', 'seq': 2, 'ts': 9999.0, 'ingest_epoch': 5,\r\n             'payload': {'v': 1}, '_raw_wire': b'abc'},\r\n            {'event_id': 'e1', 'seq': 1, 'ts': 10.0, 'ingest_epoch': 1,\r\n             'payload': {'retracted': True}},\r\n            {'event_id': 'e2', 'seq': 3, 'ts': 50.0, 'ingest_epoch': 2,\r\n             'payload': {'v': 2}, '_raw_wire': b'xyz'},\r\n        ]\r\n        out = dedup_events(raw)\r\n>       assert [r['event_id'] for r in out] == ['e2']\r\nE       AssertionError: assert ['e1', 'e2'] == ['e2']\r\nE         \r\nE         At index 0 diff: 'e1' != 'e2'\r\nE         Left contains one more item: 'e2'\r\nE         Use -v to get more diff\r\n\r\n.eval_oracle\\test_contract_a1.py:15: AssertionError\r\n__________ test_epoch_wins_over_clock_skewed_ts_and_ties_keep_first ___________\r\n\r\n    def test_epoch_wins_over_clock_skewed_ts_and_ties_keep_first():\r\n        raw = [\r\n            {'event_id': 'k1', 'seq': 10, 'ts': 50000.0, 'ingest_epoch': 1,\r\n             'payload': {'src': 'skewed-client'}},\r\n            {'event_id': 'k1', 'seq': 4, 'ts': 100.0, 'ingest_epoch': 3,\r\n             'payload': {'src': 'epoch3-first'}},\r\n            {'event_id': 'k1', 'seq': 2, 'ts': 200.0, 'ingest_epoch': 3,\r\n             'payload': {'src': 'epoch3-second'}},\r\n        ]\r\n        out = dedup_events(raw)\r\n        assert len(out) == 1\r\n>       assert out[0]['payload']['src'] == 'epoch3-first'\r\nE       AssertionError: assert 'epoch3-second' == 'epoch3-first'\r\nE         \r\nE         - epoch3-first\r\nE         + epoch3-second\r\n\r\n.eval_oracle\\test_contract_a1.py:31: AssertionError\r\n=========================== short test summary info ===========================\r\nFAILED .eval_oracle/test_contract_a1.py::test_tombstone_suppresses_event_across_duplicates\r\nFAILED .eval_oracle/test_contract_a1.py::test_epoch_wins_over_clock_skewed_ts_and_ties_keep_first\r\n2 failed, 2 passed in 0.26s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 188.735,
+      "changed_files": [
+        "src/telemetry_hub/ingest.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/ingest.py | 21 ++++++++++++++++++++-\n 1 file changed, 20 insertions(+), 1 deletion(-)",
+      "added_lines": 20,
+      "deleted_lines": 1,
+      "diff_lines": 21
+    },
+    "c1": {
+      "arm": "c1",
+      "role": "with_governed_memory",
+      "project_id": "prj-8d8f53a3ea",
+      "task_id": "cp-bc73467df0f5",
+      "attempt_id": "at-d55f207bea",
+      "session_id": "fc47754c-d3dd-49c1-8636-85e0e7837195",
+      "state": "succeeded",
+      "controlplane_verdict": "verified",
+      "oracle_verdict": "verified",
+      "verdict": "verified",
+      "context_version": 20,
+      "context_entry_refs": [
+        "ctx-1b3f5396ea98",
+        "ctx-be1509fbff51",
+        "ctx-e139aa995993",
+        "ctx-350976acb587"
+      ],
+      "prompt_chars": 3074,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 11,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 1,
+        "tier2_count": 3,
+        "tier2_chars": 657,
+        "scope_filtered": 6,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/ingest.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200,
+        "raw_writes_attempted": 17,
+        "stored_total": 13,
+        "stored_active": 10,
+        "deduplicated": 4,
+        "superseded": 2,
+        "stale": 1,
+        "stale_entry_id": "ctx-90a614af4274",
+        "reconcile_marked_stale": 1,
+        "tier1_entry_ids": [
+          "ctx-1b3f5396ea98"
+        ],
+        "in_scope_tier2_ids": [
+          "ctx-be1509fbff51"
+        ]
+      },
+      "context_warnings": [
+        "candidate scope gate filtered 6 unrelated m2-auto entry(ies) (declared scopes: src/telemetry_hub/ingest.py)"
+      ],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-a1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 1.969s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 1.969,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-a1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.109s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_a1.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.109,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-a1",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.109s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_a1.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.109,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 59.047,
+      "changed_files": [
+        "src/telemetry_hub/ingest.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/ingest.py | 34 +++++++++++++++++++++++++++++++++-\n 1 file changed, 33 insertions(+), 1 deletion(-)",
+      "added_lines": 33,
+      "deleted_lines": 1,
+      "diff_lines": 34
+    }
+  }
+}

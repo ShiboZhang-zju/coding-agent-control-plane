@@ -1,0 +1,347 @@
+{
+  "schema": "t62v2.memory_contrast/3",
+  "pair_id": "B2",
+  "pair_index": 6,
+  "track": "B",
+  "title": "B2 latency percentile summary with invalid-sample filtering under cross-file noise",
+  "target_file": "src/telemetry_hub/rolling_stats.py",
+  "execution_order": [
+    "c1",
+    "c0"
+  ],
+  "observed_dispatch_order": [
+    "c1",
+    "c0"
+  ],
+  "mode": "real",
+  "real_worker_executed": true,
+  "baseline_commit": "255061a8233a87e7acb184ff82f7ab6bcfffb1a0",
+  "circuit_breaker_reason": null,
+  "boundary_violations": [],
+  "wal_checkpoint_truncate": {
+    "busy": 0,
+    "arms": {
+      "c1": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      },
+      "c0": {
+        "busy": 0,
+        "log_frames": 0,
+        "checkpointed_frames": 0,
+        "wal_bytes_after_close": 0
+      }
+    }
+  },
+  "ledger_archive_rels": {
+    "c0": "archives/B2/ledger_c0.db",
+    "c1": "archives/B2/ledger_c1.db"
+  },
+  "ledger_recoverable": true,
+  "ledger_audit_problems": [],
+  "complete": true,
+  "arms": {
+    "c1": {
+      "arm": "c1",
+      "role": "with_governed_memory",
+      "project_id": "prj-dc7b19f4f3",
+      "task_id": "cp-964583a524d1",
+      "attempt_id": "at-9d722e732d",
+      "session_id": "137cd9be-3e9b-4030-a0d2-91a6cf105d94",
+      "state": "cancelled",
+      "controlplane_verdict": "rejected",
+      "oracle_verdict": "rejected",
+      "verdict": "rejected",
+      "context_version": 20,
+      "context_entry_refs": [
+        "ctx-aea15f1c7e81",
+        "ctx-51e51da1fa7f",
+        "ctx-ef260dda2821"
+      ],
+      "prompt_chars": 2877,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 13,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 1,
+        "tier2_count": 2,
+        "tier2_chars": 507,
+        "scope_filtered": 7,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/rolling_stats.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200,
+        "raw_writes_attempted": 17,
+        "stored_total": 13,
+        "stored_active": 10,
+        "deduplicated": 4,
+        "superseded": 2,
+        "stale": 1,
+        "stale_entry_id": "ctx-a2758466f471",
+        "reconcile_marked_stale": 1,
+        "tier1_entry_ids": [
+          "ctx-aea15f1c7e81"
+        ],
+        "in_scope_tier2_ids": []
+      },
+      "context_warnings": [
+        "candidate scope gate filtered 7 unrelated m2-auto entry(ies) (declared scopes: src/telemetry_hub/rolling_stats.py)"
+      ],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-b2",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 2.157s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.157,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b2",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.265s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b2.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.265,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b2",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 2.265s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b2.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.265,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 426.047,
+      "changed_files": [
+        "src/telemetry_hub/rolling_stats.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/rolling_stats.py | 47 +++++++++++++++++++++++++++++++++++++-\n 1 file changed, 46 insertions(+), 1 deletion(-)",
+      "added_lines": 46,
+      "deleted_lines": 1,
+      "diff_lines": 47
+    },
+    "c0": {
+      "arm": "c0",
+      "role": "without_memory",
+      "project_id": "prj-d8cf8bcc70",
+      "task_id": "cp-8d2bd4d40199",
+      "attempt_id": "at-f8618a0814",
+      "session_id": "74245553-8ee4-4534-a0af-d830118f42ba",
+      "state": "cancelled",
+      "controlplane_verdict": "rejected",
+      "oracle_verdict": "rejected",
+      "verdict": "rejected",
+      "context_version": 0,
+      "context_entry_refs": [],
+      "prompt_chars": 1983,
+      "prompt_leak_check": {
+        "clean": true,
+        "violations": []
+      },
+      "worktree_no_oracle_during_exec": {
+        "clean": true,
+        "violations": []
+      },
+      "detached_hierarchy_check": {
+        "clean": true,
+        "violations": []
+      },
+      "boundary_audit": {
+        "clean": true,
+        "tool_calls_audited": 15,
+        "jsonl_file_count": 1,
+        "violations": []
+      },
+      "boundary_violations": [],
+      "governance": {
+        "tier1_count": 0,
+        "tier2_count": 0,
+        "tier2_chars": 0,
+        "scope_filtered": 0,
+        "cap_omitted": 0,
+        "declared_scopes": [
+          "src/telemetry_hub/rolling_stats.py"
+        ],
+        "max_candidate_entries": 3,
+        "max_candidate_chars": 1200
+      },
+      "context_warnings": [],
+      "controlplane_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "public-smoke-b2",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, new_commit_with_changes:1, 2.5s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "new_commit_with_changes:1",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 2.5,
+          "stdout": "..                                                                       [100%]\r\n2 passed in 0.02s\r\n",
+          "stderr": ""
+        }
+      ],
+      "oracle_assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b2",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 3.266s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b2.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 3.266,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "assertion_results": [
+        {
+          "kind": "command_exit_zero",
+          "target": "oracle-b2",
+          "value": null,
+          "passed": true,
+          "owned": true,
+          "observed": "command exited 0 (owned=True, working_tree_changed, 3.266s)",
+          "argv": [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            ".eval_oracle/test_contract_b2.py",
+            "tests"
+          ],
+          "command_executed": true,
+          "tampered": false,
+          "tampered_paths": [],
+          "change_detected": true,
+          "change_reason": "working_tree_changed",
+          "exit_code": 0,
+          "timed_out": false,
+          "duration_s": 3.266,
+          "stdout": "....                                                                     [100%]\r\n4 passed in 0.03s\r\n",
+          "stderr": ""
+        }
+      ],
+      "warnings": [],
+      "elapsed_s": 433.75,
+      "changed_files": [
+        "src/telemetry_hub/rolling_stats.py"
+      ],
+      "out_of_scope_files": [],
+      "scope_pure": true,
+      "diff_stat": "src/telemetry_hub/rolling_stats.py | 47 +++++++++++++++++++++++++++++++++++++-\n 1 file changed, 46 insertions(+), 1 deletion(-)",
+      "added_lines": 46,
+      "deleted_lines": 1,
+      "diff_lines": 47
+    }
+  }
+}

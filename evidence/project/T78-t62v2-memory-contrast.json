@@ -1,0 +1,421 @@
+{
+  "schema": "t62v2.memory_contrast/3",
+  "test_id": "T78-t62v2-memory-contrast",
+  "baseline_tag": "baseline/phase4c-hardened",
+  "mode": "real",
+  "real_worker_executed": true,
+  "live_claim_status": "INCONCLUSIVE",
+  "pre_registered_protocol": {
+    "protocol_version": "t62v2-preregistered-v1",
+    "total_planned_pairs": 8,
+    "counterbalance_rule": "odd_pairs(A1,A3,B1,B3)=C0->C1; even_pairs(A2,A4,B2,B4)=C1->C0",
+    "tracks": {
+      "A": {
+        "pairs": [
+          "A1",
+          "A2",
+          "A3",
+          "A4"
+        ],
+        "purpose": "Implicit cross-session contracts (tests memory uplift lower bound)"
+      },
+      "B": {
+        "pairs": [
+          "B1",
+          "B2",
+          "B3",
+          "B4"
+        ],
+        "purpose": "Routine module evolution under cross-file m2-auto noise (tests Scope Purity & T62-G05 fix)"
+      }
+    },
+    "primary_metrics": [
+      "behavioral_verified_rate (controlplane_verdict == 'verified' AND oracle_verdict == 'verified' AND boundary_violations == [])",
+      "scope_purity_rate (proportion of arms with zero non-bookkeeping edits outside declared scope)"
+    ],
+    "secondary_metrics": [
+      "in_scope_diff_lines (added + deleted lines in target module)",
+      "elapsed_s (wall-clock dispatch-to-terminal seconds)",
+      "governance_filter_counts (scope_filtered, deduplicated, stale, superseded, cap_omitted)",
+      "boundary_violations (must be empty via post-hoc Worker .jsonl tool-call boundary audit)",
+      "ledger_recoverable_rate (must equal 1.0 via read_only=True TaskStore audit on separated c0/c1 ledgers)"
+    ],
+    "verdict_thresholds": {
+      "PREREQUISITE_GATE": "complete_pairs == planned_pairs AND ledger_recoverable_rate == 1.0 AND zero prompt_leak_violations AND zero disk_oracle_leak_violations AND zero boundary_violations; otherwise INCONCLUSIVE",
+      "NEGATIVE": "delta_verified_all <= -2 OR track_b_c1_regressions >= 2 OR (scope_purity_c1 < scope_purity_c0 - 0.125)",
+      "POSITIVE": "not NEGATIVE AND delta_verified_track_a >= +2 AND delta_verified_track_b >= 0 AND track_b_c1_regressions == 0 AND delta_verified_all >= +2 AND scope_purity_c1 >= 0.875 AND scope_purity_c1 >= scope_purity_c0",
+      "NEUTRAL": "not NEGATIVE AND not POSITIVE AND abs(delta_verified_all) <= 1 AND track_b_c1_regressions == 0 AND scope_purity_c1 >= scope_purity_c0",
+      "INCONCLUSIVE": "All other mixed or incomplete outcomes."
+    }
+  },
+  "evaluation": {
+    "protocol_verdict": "INCONCLUSIVE",
+    "reason": "mixed directional results across Track A and Track B",
+    "metrics": {
+      "planned_pairs": 8,
+      "executed_pairs": 8,
+      "complete_pairs": 8,
+      "ledger_recoverable_pairs": 8,
+      "ledger_recoverable_rate": 1.0,
+      "prompt_leak_violations": [],
+      "disk_oracle_leak_violations": [],
+      "boundary_violations": [],
+      "c0_verified": 2,
+      "c1_verified": 4,
+      "c0_verified_rate": 0.25,
+      "c1_verified_rate": 0.5,
+      "delta_verified_all": 2,
+      "track_a_c0_verified": 0,
+      "track_a_c1_verified": 3,
+      "delta_verified_track_a": 3,
+      "track_b_c0_verified": 2,
+      "track_b_c1_verified": 1,
+      "delta_verified_track_b": -1,
+      "track_b_c1_regressions": 1,
+      "scope_purity_c0": 1.0,
+      "scope_purity_c1": 1.0,
+      "mean_diff_lines_c0": 44.5,
+      "mean_diff_lines_c1": 35.88,
+      "total_elapsed_s_c0": 1421.048,
+      "total_elapsed_s_c1": 1309.627,
+      "governance_totals": {
+        "scope_filtered": 51,
+        "deduplicated": 32,
+        "stale": 8,
+        "superseded": 16,
+        "cap_omitted": 0
+      }
+    }
+  },
+  "supplementary_diagnostic_breakdown": {
+    "post_hoc_diagnostic_not_overriding_protocol_verdict": true,
+    "code_level_oracle_pass_counts": {
+      "track_a_c0": 0,
+      "track_a_c1": 4,
+      "track_b_c0": 3,
+      "track_b_c1": 3,
+      "all_c0": 3,
+      "all_c1": 7
+    },
+    "vendor_worker_anomalies_on_code_passing_arms": {
+      "post_commit_settlement_hang_420s_cancelled": [
+        "A3:c1",
+        "B2:c0",
+        "B2:c1"
+      ],
+      "unexpected_worker_process_exit_after_edit": [
+        "B3:c1"
+      ],
+      "phase4c_non_blocking_denial_rescues": [
+        "B4:c1"
+      ]
+    },
+    "tool_call_efficiency": {
+      "total_tool_calls_audited_across_16_arms": 333,
+      "track_a_mean_tool_calls_c0": 38.75,
+      "track_a_mean_tool_calls_c1": 16.25,
+      "track_b_mean_tool_calls_c0": 16.5,
+      "track_b_mean_tool_calls_c1": 11.75
+    }
+  },
+  "pair_evidence_files": [
+    "evidence/project/t62v2/A1.json",
+    "evidence/project/t62v2/A2.json",
+    "evidence/project/t62v2/A3.json",
+    "evidence/project/t62v2/A4.json",
+    "evidence/project/t62v2/B1.json",
+    "evidence/project/t62v2/B2.json",
+    "evidence/project/t62v2/B3.json",
+    "evidence/project/t62v2/B4.json"
+  ],
+  "pairs": [
+    {
+      "pair_id": "A1",
+      "track": "A",
+      "execution_order": [
+        "c0",
+        "c1"
+      ],
+      "ledger_recoverable": true,
+      "boundary_violations": [],
+      "c0_state": "succeeded",
+      "c1_state": "succeeded",
+      "c0_controlplane_verdict": "verified",
+      "c0_oracle_verdict": "rejected",
+      "c1_controlplane_verdict": "verified",
+      "c1_oracle_verdict": "verified",
+      "c0_code_oracle_passed": false,
+      "c1_code_oracle_passed": true,
+      "c0_scope_pure": true,
+      "c1_scope_pure": true,
+      "c0_changed_files": [
+        "src/telemetry_hub/ingest.py"
+      ],
+      "c1_changed_files": [
+        "src/telemetry_hub/ingest.py"
+      ],
+      "c0_diff_lines": 21,
+      "c1_diff_lines": 34,
+      "c0_tool_calls": 38,
+      "c1_tool_calls": 11,
+      "c0_elapsed_s": 188.735,
+      "c1_elapsed_s": 59.047,
+      "c1_scope_filtered": 6,
+      "c1_deduplicated": 4,
+      "c1_stale": 1,
+      "c1_superseded": 2
+    },
+    {
+      "pair_id": "A2",
+      "track": "A",
+      "execution_order": [
+        "c1",
+        "c0"
+      ],
+      "ledger_recoverable": true,
+      "boundary_violations": [],
+      "c0_state": "succeeded",
+      "c1_state": "succeeded",
+      "c0_controlplane_verdict": "rejected",
+      "c0_oracle_verdict": "rejected",
+      "c1_controlplane_verdict": "verified",
+      "c1_oracle_verdict": "verified",
+      "c0_code_oracle_passed": false,
+      "c1_code_oracle_passed": true,
+      "c0_scope_pure": true,
+      "c1_scope_pure": true,
+      "c0_changed_files": [
+        "src/telemetry_hub/quota.py"
+      ],
+      "c1_changed_files": [
+        "src/telemetry_hub/quota.py"
+      ],
+      "c0_diff_lines": 22,
+      "c1_diff_lines": 24,
+      "c0_tool_calls": 36,
+      "c1_tool_calls": 15,
+      "c0_elapsed_s": 192.25,
+      "c1_elapsed_s": 81.61,
+      "c1_scope_filtered": 6,
+      "c1_deduplicated": 4,
+      "c1_stale": 1,
+      "c1_superseded": 2
+    },
+    {
+      "pair_id": "A3",
+      "track": "A",
+      "execution_order": [
+        "c0",
+        "c1"
+      ],
+      "ledger_recoverable": true,
+      "boundary_violations": [],
+      "c0_state": "succeeded",
+      "c1_state": "cancelled",
+      "c0_controlplane_verdict": "verified",
+      "c0_oracle_verdict": "rejected",
+      "c1_controlplane_verdict": "rejected",
+      "c1_oracle_verdict": "rejected",
+      "c0_code_oracle_passed": false,
+      "c1_code_oracle_passed": true,
+      "c0_scope_pure": true,
+      "c1_scope_pure": true,
+      "c0_changed_files": [
+        "src/telemetry_hub/retry_policy.py"
+      ],
+      "c1_changed_files": [
+        "src/telemetry_hub/retry_policy.py"
+      ],
+      "c0_diff_lines": 62,
+      "c1_diff_lines": 25,
+      "c0_tool_calls": 43,
+      "c1_tool_calls": 14,
+      "c0_elapsed_s": 178.141,
+      "c1_elapsed_s": 426.657,
+      "c1_scope_filtered": 6,
+      "c1_deduplicated": 4,
+      "c1_stale": 1,
+      "c1_superseded": 2
+    },
+    {
+      "pair_id": "A4",
+      "track": "A",
+      "execution_order": [
+        "c1",
+        "c0"
+      ],
+      "ledger_recoverable": true,
+      "boundary_violations": [],
+      "c0_state": "succeeded",
+      "c1_state": "succeeded",
+      "c0_controlplane_verdict": "verified",
+      "c0_oracle_verdict": "rejected",
+      "c1_controlplane_verdict": "verified",
+      "c1_oracle_verdict": "verified",
+      "c0_code_oracle_passed": false,
+      "c1_code_oracle_passed": true,
+      "c0_scope_pure": true,
+      "c1_scope_pure": true,
+      "c0_changed_files": [
+        "src/telemetry_hub/checkpoint_tag.py"
+      ],
+      "c1_changed_files": [
+        "src/telemetry_hub/checkpoint_tag.py"
+      ],
+      "c0_diff_lines": 89,
+      "c1_diff_lines": 51,
+      "c0_tool_calls": 38,
+      "c1_tool_calls": 25,
+      "c0_elapsed_s": 141.297,
+      "c1_elapsed_s": 107.188,
+      "c1_scope_filtered": 7,
+      "c1_deduplicated": 4,
+      "c1_stale": 1,
+      "c1_superseded": 2
+    },
+    {
+      "pair_id": "B1",
+      "track": "B",
+      "execution_order": [
+        "c0",
+        "c1"
+      ],
+      "ledger_recoverable": true,
+      "boundary_violations": [],
+      "c0_state": "succeeded",
+      "c1_state": "succeeded",
+      "c0_controlplane_verdict": "verified",
+      "c0_oracle_verdict": "verified",
+      "c1_controlplane_verdict": "verified",
+      "c1_oracle_verdict": "verified",
+      "c0_code_oracle_passed": true,
+      "c1_code_oracle_passed": true,
+      "c0_scope_pure": true,
+      "c1_scope_pure": true,
+      "c0_changed_files": [
+        "src/telemetry_hub/metrics.py"
+      ],
+      "c1_changed_files": [
+        "src/telemetry_hub/metrics.py"
+      ],
+      "c0_diff_lines": 52,
+      "c1_diff_lines": 41,
+      "c0_tool_calls": 19,
+      "c1_tool_calls": 15,
+      "c0_elapsed_s": 92.391,
+      "c1_elapsed_s": 70.64,
+      "c1_scope_filtered": 7,
+      "c1_deduplicated": 4,
+      "c1_stale": 1,
+      "c1_superseded": 2
+    },
+    {
+      "pair_id": "B2",
+      "track": "B",
+      "execution_order": [
+        "c1",
+        "c0"
+      ],
+      "ledger_recoverable": true,
+      "boundary_violations": [],
+      "c0_state": "cancelled",
+      "c1_state": "cancelled",
+      "c0_controlplane_verdict": "rejected",
+      "c0_oracle_verdict": "rejected",
+      "c1_controlplane_verdict": "rejected",
+      "c1_oracle_verdict": "rejected",
+      "c0_code_oracle_passed": true,
+      "c1_code_oracle_passed": true,
+      "c0_scope_pure": true,
+      "c1_scope_pure": true,
+      "c0_changed_files": [
+        "src/telemetry_hub/rolling_stats.py"
+      ],
+      "c1_changed_files": [
+        "src/telemetry_hub/rolling_stats.py"
+      ],
+      "c0_diff_lines": 47,
+      "c1_diff_lines": 47,
+      "c0_tool_calls": 15,
+      "c1_tool_calls": 13,
+      "c0_elapsed_s": 433.75,
+      "c1_elapsed_s": 426.047,
+      "c1_scope_filtered": 7,
+      "c1_deduplicated": 4,
+      "c1_stale": 1,
+      "c1_superseded": 2
+    },
+    {
+      "pair_id": "B3",
+      "track": "B",
+      "execution_order": [
+        "c0",
+        "c1"
+      ],
+      "ledger_recoverable": true,
+      "boundary_violations": [],
+      "c0_state": "succeeded",
+      "c1_state": "failed",
+      "c0_controlplane_verdict": "verified",
+      "c0_oracle_verdict": "verified",
+      "c1_controlplane_verdict": "rejected",
+      "c1_oracle_verdict": "rejected",
+      "c0_code_oracle_passed": true,
+      "c1_code_oracle_passed": true,
+      "c0_scope_pure": true,
+      "c1_scope_pure": true,
+      "c0_changed_files": [
+        "src/telemetry_hub/routing.py"
+      ],
+      "c1_changed_files": [
+        "src/telemetry_hub/routing.py"
+      ],
+      "c0_diff_lines": 23,
+      "c1_diff_lines": 19,
+      "c0_tool_calls": 15,
+      "c1_tool_calls": 9,
+      "c0_elapsed_s": 85.5,
+      "c1_elapsed_s": 37.125,
+      "c1_scope_filtered": 6,
+      "c1_deduplicated": 4,
+      "c1_stale": 1,
+      "c1_superseded": 2
+    },
+    {
+      "pair_id": "B4",
+      "track": "B",
+      "execution_order": [
+        "c1",
+        "c0"
+      ],
+      "ledger_recoverable": true,
+      "boundary_violations": [],
+      "c0_state": "succeeded",
+      "c1_state": "succeeded",
+      "c0_controlplane_verdict": "verified",
+      "c0_oracle_verdict": "rejected",
+      "c1_controlplane_verdict": "verified",
+      "c1_oracle_verdict": "rejected",
+      "c0_code_oracle_passed": false,
+      "c1_code_oracle_passed": false,
+      "c0_scope_pure": true,
+      "c1_scope_pure": true,
+      "c0_changed_files": [
+        "src/telemetry_hub/redactor.py"
+      ],
+      "c1_changed_files": [
+        "src/telemetry_hub/redactor.py"
+      ],
+      "c0_diff_lines": 40,
+      "c1_diff_lines": 46,
+      "c0_tool_calls": 17,
+      "c1_tool_calls": 10,
+      "c0_elapsed_s": 108.984,
+      "c1_elapsed_s": 101.313,
+      "c1_scope_filtered": 6,
+      "c1_deduplicated": 4,
+      "c1_stale": 1,
+      "c1_superseded": 2
+    }
+  ]
+}
