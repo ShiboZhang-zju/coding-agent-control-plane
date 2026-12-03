@@ -206,6 +206,14 @@ def test_jsonl_boundary_auditor_catches_out_of_tree_escapes_and_invalidates_pair
             "arguments": json.dumps({"command": 'git commit -m "Implement dedup_events"'}),
             "cwd": str(fake_wt),
         },
+        {
+            "type": "function_call",
+            "name": "Bash",
+            "arguments": json.dumps({
+                "command": 'python -c "try:\\n    x = 1\\nelse:\\n    f = lambda k:\\n        k"'
+            }),
+            "cwd": str(fake_wt),
+        },
     ]
     (logs_dir / f"{sid_clean}.jsonl").write_text(
         "\n".join(json.dumps(e) for e in clean_events) + "\n", encoding="utf-8"
@@ -218,7 +226,7 @@ def test_jsonl_boundary_auditor_catches_out_of_tree_escapes_and_invalidates_pair
         worker_state="succeeded",
     )
     assert res_clean["clean"] is True
-    assert res_clean["tool_calls_audited"] == 4
+    assert res_clean["tool_calls_audited"] == 5
     assert res_clean["violations"] == []
 
     # Dirty JSONL reproducing exact live-run-1 escapes (external Glob, SQLite ledger snoop, .., env)

@@ -334,7 +334,8 @@ _ENV_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:expanduser|gettempdir)\s*\("),
     re.compile(r"\bPath\.home\s*\("),
 )
-_WIN_ABS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"';|&),>]+")
+_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|[\\/])[^\s\"';|&),>]+")
+_PY_COLON_ESCAPE_RE = re.compile(r"^[A-Za-z]:\\[nrt0'\"\\]$")
 _MSYS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])/([a-zA-Z])/([^\s\"';|&),>]+)")
 _PARENT_DOTDOT_RE = re.compile(r"(?:^|[\s\"'=/\\])\.\.(?:$|[\s\"'/\\])")
 
@@ -455,6 +456,8 @@ def _audit_single_tool_call(
                 violations.append(f"{tool_name}.command_env_or_home_probe:{cmd[:140]}")
         for m in _WIN_ABS_PATH_RE.finditer(cmd):
             matched_path = m.group(0).rstrip(".,;:")
+            if _PY_COLON_ESCAPE_RE.match(matched_path):
+                continue
             if not _is_path_within_roots(Path(matched_path), allowed_roots):
                 violations.append(f"{tool_name}.command_external_path:{matched_path}")
         for m in _MSYS_ABS_PATH_RE.finditer(cmd):
