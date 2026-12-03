@@ -81,6 +81,7 @@ ALLOW_RULES: tuple[str, ...] = (
     "Bash(git add:*)",
     "Bash(git commit:*)",
     "Bash(git stash:*)",
+    "Bash(git merge:*)",
     # tests: the interpreter and the two common runners, nothing else.
     "Bash(python:*)",
     "Bash(python3:*)",
@@ -98,6 +99,7 @@ ALLOW_RULES: tuple[str, ...] = (
     "PowerShell(git add:*)",
     "PowerShell(git commit:*)",
     "PowerShell(git stash:*)",
+    "PowerShell(git merge:*)",
     "PowerShell(python:*)",
     "PowerShell(python3:*)",
     "PowerShell(pytest:*)",

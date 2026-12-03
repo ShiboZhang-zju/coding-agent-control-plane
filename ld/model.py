@@ -33,7 +33,7 @@ _SYSTEM_PROMPT = (
     "- parameters.assertions is an ARRAY OF OBJECTS with kind and target "
     "(and value for file_contains: target is the file path, value is the "
     "text it must contain). kind is one of file_exists, file_contains, "
-    "git_commit, git_clean, path_absent. Never strings.\n"
+    "git_commit, git_clean, git_branch, path_absent. Never strings.\n"
     "- Do not invent task ids, project ids, verdicts or evidence refs that "
     "are not present in the input.\n"
     "- If you cannot act safely, use a request_human decision.\n"

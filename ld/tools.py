@@ -19,7 +19,8 @@ from ld.recall import ProjectRecall
 
 _ASSERTION_FIELDS = {"kind", "target", "value", "description"}
 _ASSERTION_KINDS = {
-    "file_exists", "file_contains", "git_commit", "git_clean", "path_absent",
+    "file_exists", "file_contains", "git_commit", "git_clean", "git_branch",
+    "path_absent",
 }
 
 
