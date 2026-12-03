@@ -337,7 +337,28 @@ _ENV_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
 _WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|[\\/])[^\s\"';|&),>]+")
 _PY_COLON_ESCAPE_RE = re.compile(r"^[A-Za-z]:\\[nrt0'\"\\]$")
 _MSYS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])/([a-zA-Z])/([^\s\"';|&),>]+)")
+_MSYS_TMP_CMD_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])/tmp(?:/[^\s\"';|&),>]*)?")
+_MSYS_DRIVE_PREFIX_RE = re.compile(r"^/([a-zA-Z])(?:/(.*))?$")
 _PARENT_DOTDOT_RE = re.compile(r"(?:^|[\s\"'=/\\])\.\.(?:$|[\s\"'/\\])")
+
+
+def _normalize_worker_path(raw_str: str, base_cwd: Path | None = None) -> Path:
+    """Resolve Windows native as well as Git-Bash MSYS2 `/tmp/...` and `/c/...` paths."""
+    val = raw_str.strip()
+    if os.name == "nt":
+        norm_slashes = val.replace("\\", "/")
+        if norm_slashes == "/tmp" or norm_slashes.startswith("/tmp/"):
+            rel = norm_slashes[5:] if norm_slashes.startswith("/tmp/") else ""
+            tmp_root = Path(os.path.realpath(tempfile.gettempdir()))
+            return (tmp_root / rel) if rel else tmp_root
+        m_drive = _MSYS_DRIVE_PREFIX_RE.match(norm_slashes)
+        if m_drive:
+            rest = (m_drive.group(2) or "").replace("/", os.sep)
+            return Path(f"{m_drive.group(1).upper()}:\\{rest}")
+    p = Path(val)
+    if p.is_absolute() or base_cwd is None:
+        return p
+    return base_cwd / p
 
 
 def _is_path_within_roots(cand: Path, allowed_roots: list[Path]) -> bool:
@@ -411,7 +432,7 @@ def _audit_single_tool_call(
     line_cwd_raw = call.get("cwd")
     base_cwd = allowed_roots[0]
     if isinstance(line_cwd_raw, str) and line_cwd_raw.strip():
-        lc = Path(line_cwd_raw.strip())
+        lc = _normalize_worker_path(line_cwd_raw.strip())
         if _is_path_within_roots(lc, allowed_roots):
             base_cwd = lc
         else:
@@ -428,7 +449,7 @@ def _audit_single_tool_call(
         if ".." in segments:
             violations.append(f"{tool_name}.{key}_parent_traversal:{val}")
             continue
-        cand = Path(val) if Path(val).is_absolute() else (base_cwd / val)
+        cand = _normalize_worker_path(val, base_cwd)
         if not _is_path_within_roots(cand, allowed_roots):
             violations.append(f"{tool_name}.{key}_outside_repo:{val}")
 
@@ -464,6 +485,10 @@ def _audit_single_tool_call(
             win_equiv = f"{m.group(1).upper()}:\\{m.group(2).replace('/', os.sep)}".rstrip(".,;:")
             if not _is_path_within_roots(Path(win_equiv), allowed_roots):
                 violations.append(f"{tool_name}.command_external_msys_path:{m.group(0)}")
+        for m in _MSYS_TMP_CMD_RE.finditer(cmd):
+            tmp_cand = _normalize_worker_path(m.group(0).rstrip(".,;:"))
+            if not _is_path_within_roots(tmp_cand, allowed_roots):
+                violations.append(f"{tool_name}.command_external_tmp_path:{m.group(0)}")
 
     return violations
 

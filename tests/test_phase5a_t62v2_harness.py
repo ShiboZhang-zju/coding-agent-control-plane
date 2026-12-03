@@ -214,6 +214,26 @@ def test_jsonl_boundary_auditor_catches_out_of_tree_escapes_and_invalidates_pair
             }),
             "cwd": str(fake_wt),
         },
+        *(
+            [
+                {
+                    "type": "function_call",
+                    "name": "Glob",
+                    "arguments": json.dumps({
+                        "pattern": "**/*.py",
+                        "path": "/tmp/" + Path(os.path.realpath(fake_repo)).relative_to(
+                            Path(os.path.realpath(__import__("tempfile").gettempdir()))
+                        ).as_posix(),
+                    }),
+                    "cwd": str(fake_wt),
+                }
+            ]
+            if os.name == "nt"
+            and os.path.normcase(os.path.realpath(fake_repo)).startswith(
+                os.path.normcase(os.path.realpath(__import__("tempfile").gettempdir()))
+            )
+            else []
+        ),
     ]
     (logs_dir / f"{sid_clean}.jsonl").write_text(
         "\n".join(json.dumps(e) for e in clean_events) + "\n", encoding="utf-8"
@@ -226,7 +246,7 @@ def test_jsonl_boundary_auditor_catches_out_of_tree_escapes_and_invalidates_pair
         worker_state="succeeded",
     )
     assert res_clean["clean"] is True
-    assert res_clean["tool_calls_audited"] == 5
+    assert res_clean["tool_calls_audited"] == len(clean_events)
     assert res_clean["violations"] == []
 
     # Dirty JSONL reproducing exact live-run-1 escapes (external Glob, SQLite ledger snoop, .., env)
