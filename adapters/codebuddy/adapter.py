@@ -51,14 +51,48 @@ _STATE_MAP = {
 }
 
 
-def _pid_alive(pid: int) -> bool:
-    """True when the OS still owns this PID (Windows tasklist)."""
+def _probe_pid_alive(pid: int | None) -> bool | None:
+    """Cross-platform three-state OS process liveness probe.
+
+    Returns:
+        True  -- the OS confirms the process exists.
+        False -- reliable evidence the process does not exist.
+        None  -- cannot confirm (invalid PID or probe error).
+    """
+    if pid is None or isinstance(pid, bool):
+        return None
     try:
-        out = winproc.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                             capture_output=True, text=True, timeout=15).stdout
-        return str(pid) in out
-    except Exception:  # noqa: BLE001
-        return True     # unknown -> do not declare lost
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid_int <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            proc = winproc.run(
+                ["tasklist", "/FI", f"PID eq {pid_int}", "/NH"],
+                capture_output=True, text=True, timeout=20,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        if proc.returncode != 0:
+            return None
+        return str(pid_int) in (proc.stdout or "")
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when the OS still owns this PID; unknown stays True (never lost)."""
+    result = _probe_pid_alive(pid)
+    return True if result is None else result
 
 
 def _git(cwd: str, *args: str) -> tuple[int, str]:
@@ -378,15 +412,7 @@ class CodeBuddyAdapter:
         Returns None when the probe itself failed: the control plane treats that
         as "unknown", never as "dead" (see ControlPlane._process_alive).
         """
-        if not pid:
-            return None
-        try:
-            p = winproc.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], timeout=20)
-        except Exception:  # noqa: BLE001
-            return None
-        if p.returncode != 0:
-            return None
-        return str(pid) in (p.stdout or "")
+        return _probe_pid_alive(pid)
 
     def _task_id_for(self, job_id: str) -> str:
         meta = self._meta.get(job_id, {})

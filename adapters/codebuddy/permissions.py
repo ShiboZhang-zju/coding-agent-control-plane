@@ -81,6 +81,7 @@ ALLOW_RULES: tuple[str, ...] = (
     "Bash(git add:*)",
     "Bash(git commit:*)",
     "Bash(git stash:*)",
+    "Bash(git merge:*)",
     # working-directory read-only probe (exact command only; no flags or chaining).
     "Bash(pwd)",
     # tests: the interpreter and the two common runners, nothing else.
@@ -100,6 +101,7 @@ ALLOW_RULES: tuple[str, ...] = (
     "PowerShell(git add:*)",
     "PowerShell(git commit:*)",
     "PowerShell(git stash:*)",
+    "PowerShell(git merge:*)",
     "PowerShell(pwd)",
     "PowerShell(Get-Location)",
     "PowerShell(python:*)",

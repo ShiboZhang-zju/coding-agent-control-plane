@@ -32,8 +32,8 @@ _BEHAVIORAL_ASSERTION_FIELDS = {
     "allow_config_edits", "authorized_config_paths",
 }
 _ASSERTION_KINDS = {
-    "file_exists", "file_contains", "git_commit", "git_clean", "path_absent",
-    "command_exit_zero",
+    "file_exists", "file_contains", "git_commit", "git_clean", "git_branch",
+    "path_absent", "command_exit_zero",
 }
 
 

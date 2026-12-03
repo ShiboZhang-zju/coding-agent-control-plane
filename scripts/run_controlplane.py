@@ -28,8 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from adapters.codebuddy.adapter import CodeBuddyAdapter  # noqa: E402
-from adapters.codebuddy.client import Api  # noqa: E402
+from adapters.registry import create_adapter, list_adapters  # noqa: E402
 from controlplane.plane import ControlPlane  # noqa: E402
 from controlplane.project_service import ProjectService  # noqa: E402
 from controlplane.runtime import ControlPlaneRuntime, RuntimeConfig  # noqa: E402
@@ -74,6 +73,8 @@ def build_goal_runner(plane: ControlPlane, store: TaskStore, args,
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="automatic control-plane reconciliation runtime")
+    ap.add_argument("--adapter", default="codebuddy",
+                    help=f"registered worker adapter name (available: {', '.join(list_adapters())})")
     ap.add_argument("--base", default="http://127.0.0.1:8787",
                     help="loopback worker HTTP base URL")
     ap.add_argument("--ledger", type=Path, default=None,
@@ -127,7 +128,7 @@ def main() -> int:
     goal_store = None
     goal_runner = None
     try:
-        adapter = CodeBuddyAdapter(Api(base=args.base), autologin=True)
+        adapter = create_adapter(args.adapter, base=args.base, autologin=True)
         plane = ControlPlane(
             adapter, store, require_registered_projects=True,
             node_id=args.node_id, worker_instance_id=args.worker_instance_id)

@@ -179,7 +179,15 @@ class BuiltContext:
 
 
 def _tokens(text: str) -> set[str]:
-    return {m.group(0).lower() for m in _WORD_RE.finditer(text or "")}
+    out: set[str] = set()
+    for match in _WORD_RE.finditer(text or ""):
+        token = match.group(0).lower()
+        if "\u4e00" <= token[0] <= "\u9fff":
+            for index in range(len(token) - 1):
+                out.add(token[index:index + 2])
+        else:
+            out.add(token)
+    return out
 
 
 def _entry_text(entry: dict) -> str:

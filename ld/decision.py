@@ -72,8 +72,8 @@ _BEHAVIORAL_ASSERTION_FIELDS = {
     "allow_config_edits", "authorized_config_paths",
 }
 _ASSERTION_KINDS = {
-    "file_exists", "file_contains", "git_commit", "git_clean", "path_absent",
-    "command_exit_zero",
+    "file_exists", "file_contains", "git_commit", "git_clean", "git_branch",
+    "path_absent", "command_exit_zero",
 }
 _PROJECT_COUNT_FIELDS = {
     "total", "active", "verified", "rejected", "inconclusive", "pending",
@@ -633,9 +633,9 @@ def decision_schema() -> dict[str, Any]:
                     "assertions": (
                         "artifact or behavioral checks the control plane verifies "
                         "independently after the task: file_exists / file_contains / "
-                        "path_absent / git_commit / git_clean / command_exit_zero "
-                        "(structured argv allowlisted test runner + optional "
-                        "immutable_paths and timeout_s)"),
+                        "path_absent / git_commit / git_clean / git_branch / "
+                        "command_exit_zero (structured argv allowlisted test runner + "
+                        "optional immutable_paths and timeout_s)"),
                 },
             },
             "wait": {"required_parameters": ["task_id"]},

@@ -1492,8 +1492,13 @@ class ControlPlane:
                         check_local=False,
                     )
             else:
-                violations += side_effects(observed_cwd, baseline, allowed_paths=declared,
-                                           allowed_prefixes=bookkeeping)
+                side_effect_baseline = (
+                    {**baseline, "siblings": {}} if (in_worktree and baseline) else baseline
+                )
+                violations += side_effects(
+                    observed_cwd, side_effect_baseline,
+                    allowed_paths=declared, allowed_prefixes=bookkeeping,
+                )
         incoming_warnings = [str(w) for w in (snap.warnings or [])]
         effective_state = snap.state
         if self._can_rescue_non_blocking_permission_denial(snap, results, violations):
