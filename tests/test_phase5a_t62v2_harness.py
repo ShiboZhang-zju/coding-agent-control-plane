@@ -409,7 +409,17 @@ def test_worker_tampering_hidden_oracle_or_pytest_ini_or_agents_md_is_rejected(t
     assert c1_res["controlplane_assertion_results"][0]["tampered"] is True
 
 
+def _evidence_status() -> set[str]:
+    out = subprocess.run(
+        ["git", "-c", f"safe.directory={REPO_ROOT.as_posix()}", "status", "-s",
+         "--", "evidence/", "AGENTS.md"],
+        cwd=str(REPO_ROOT), capture_output=True, text=True, check=True,
+    ).stdout
+    return {ln for ln in out.splitlines() if ln.strip()}
+
+
 def test_selective_pairs_flag_and_resume_dir_workflow(tmp_path: Path):
+    evidence_before = _evidence_status()
     resume_root = tmp_path / "pilot_then_resume"
 
     pilot = run_benchmark(
@@ -434,14 +444,10 @@ def test_selective_pairs_flag_and_resume_dir_workflow(tmp_path: Path):
     assert resumed["evaluation"]["metrics"]["complete_pairs"] == 4
     assert resumed["evaluation"]["metrics"]["ledger_recoverable_rate"] == 1.0
 
-    git_ev = subprocess.run(
-        ["git", "-c", f"safe.directory={REPO_ROOT.as_posix()}", "status", "-s", "evidence/", "AGENTS.md"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert git_ev.stdout.strip() == ""
+    git_ev = _evidence_status()
+    # Only this harness's effect is asserted: residue left by unrelated tests
+    # earlier in a full-suite run must not be attributed to it.
+    assert git_ev - evidence_before == set()
 
 
 def test_preregistered_protocol_classifications_are_mutually_consistent():
